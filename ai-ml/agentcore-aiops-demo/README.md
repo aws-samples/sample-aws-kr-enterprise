@@ -298,14 +298,16 @@ aiops-demo/
 | 도구 | 설명 |
 |------|------|
 | `query_cloudwatch_logs` | CloudWatch Logs Insights 쿼리 |
-| `lookup_cloudtrail_events` | CloudTrail API 변경 이력 (누가 무엇을 변경했는지) |
+| `lookup_cloudtrail_events` | CloudTrail 쓰기 API 이력 (시간 구간 지정, 누가·무엇을·어떤 파라미터로 변경했는지) |
 | `get_ec2_console_output` | EC2 인스턴스 시스템 로그 |
 | `get_config_history` | AWS Config 리소스 설정 변경 이력 |
 | `get_metric_data` | CloudWatch 메트릭 데이터 조회 |
 | `describe_alarms` | CloudWatch 알람 상태 조회 |
 | `list_metrics` | CloudWatch 메트릭 목록 조회 |
 | `describe_instances` | EC2 인스턴스 상태 |
-| `describe_target_health` | ALB Target Group 헬스 체크 |
+| `get_resource_configuration` | Cloud Control API로 임의 리소스 유형의 현재 설정 조회 (리스너, 라우트 테이블, NACL 등) |
+| `describe_target_groups` | Target Group 설정(헬스체크 프로토콜·포트·경로·matcher·임계값) + 타겟 상태 |
+| `describe_target_health` | Target Group 타겟 헬스 상태 (ARN 또는 이름 지정 필요) |
 | `check_security_groups` | Security Group 규칙 조회 |
 | `describe_db_instances` | RDS 인스턴스 상태 |
 | `describe_auto_scaling_groups` | ASG 상태 및 인스턴스 목록 |

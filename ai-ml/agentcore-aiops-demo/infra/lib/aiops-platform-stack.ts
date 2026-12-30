@@ -168,7 +168,10 @@ export class AiopsPlatformStack extends cdk.Stack {
             "route53:Get*", "route53:List*",
             "s3:GetObject", "s3:ListBucket",
             "dynamodb:GetItem", "dynamodb:Scan", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem",
-            "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+            "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+            // Generic read of resource configuration (get_resource_configuration tool). Cloud Control also
+            // requires the service's own read permission for each resource type.
+            "cloudcontrol:GetResource", "cloudcontrol:ListResources"],
           resources: ["*"],
         }),
         // Write: remediation (specific APIs only, no destructive actions)

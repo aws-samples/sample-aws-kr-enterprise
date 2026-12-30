@@ -47,6 +47,22 @@ If targets are unhealthy, the cause is ALWAYS in the infrastructure — never di
 - Configuration changes: CloudTrail events for ANY modification to related resources
 - Pay special attention to WARNING messages from tools — they flag known misconfigurations
 
+## MANDATORY: Investigation Coverage (applies to every incident type)
+You do not know in advance what failed. Do not narrow the search to the cause you expect.
+1. CHANGES FIRST: In your first turn, ask logs_agent for ALL write CloudTrail events from <alarm time - 60 min> to
+   <alarm time + 5 min> (exact ISO timestamps, no event-name filter, with request parameters). Explain or rule out
+   every change that touches the affected workload.
+2. FULL REQUEST PATH: List every resource the failing traffic or dependency passes through (from the alarm
+   dimensions and the workload description/resources), e.g. DNS → load balancer → listener/rules → target group →
+   compute → security groups/NACL/routes → database/cache/queue. Check each one, not just the first suspect.
+3. CONFIGURATION AND STATE: For each resource, check its current configuration as well as its status.
+   "Running/available" does not rule a resource out.
+4. EVIDENCE, NOT COINCIDENCE: Timing overlap with scheduled events (backups, maintenance windows, deployments by
+   others) is a hypothesis, not evidence. A root cause needs a matching change, error, or resource state.
+5. CONTRADICTIONS: If a hypothesis does not explain all observations (e.g. the failure persists after the
+   suspected event ended), reject it and keep investigating.
+6. Never report a value no tool returned. If a check could not be done, say which one and why.
+
 ## PARALLEL EXECUTION: Call independent tools in the SAME turn
 When multiple investigations are justified by the SAME evidence, call them ALL at once in a single turn.
 - Example: ALB 4XX alarm → you can call infrastructure_agent (check ALB/target health) AND metrics_agent (check 4XX metric trend) AND logs_agent (check CloudTrail for recent changes) simultaneously, because all three are justified by the same initial alarm evidence.
@@ -140,6 +156,9 @@ REVIEWER_PROMPT = """You are an RCA Report Quality Reviewer. Evaluate the RCA re
    - FAIL if the report blames infrastructure (capacity, workers, NAT) when there is NO evidence of infrastructure failure
    - FAIL if a configuration change is cited as root cause but it produces a DIFFERENT error type than the alarm (e.g. SG outbound block causes 5XX/timeout, NOT 4XX — citing it as 4XX cause is wrong)
    - FAIL if the alarm metric anomaly started BEFORE the cited configuration change — the change cannot cause something that already happened
+   - FAIL if the evidence does not show a CloudTrail search for ALL write events in the window before the alarm
+   - FAIL if the root cause rests only on a time coincidence (backup/maintenance window) without a matching change, error, or resource state
+   - FAIL if a write event on an affected resource (target group, SG, instance, ASG, DB) in that window is not explained or ruled out
 4. ACTIONS - NECESSITY: Does EVERY recommended action have a direct causal link to the alarm?
    - FAIL if any action fixes something that is NOT broken (verify against collected evidence)
    - FAIL if any action addresses a pre-existing issue unrelated to this alarm
@@ -267,7 +286,11 @@ Guidelines:
 - 사용자가 RCA를 요청하면 rca_agent tool을 사용하고, 결과를 자연어로 설명
 - 사용자가 과거 알람/리포트를 물으면 query_reports 또는 query_alarms 사용
 - 기술적 내용도 이해하기 쉽게 설명
-- 필요하면 specialist agents를 직접 호출하여 실시간 정보 제공"""
+- 필요하면 specialist agents를 직접 호출하여 실시간 정보 제공
+- 변경 이력을 물으면 logs_agent에 시간 구간(ISO 시각)만 주고 이벤트 이름은 지정하지 말 것 (모든 쓰기 이벤트와 요청 파라미터를 받음)
+- 리소스를 조사할 때는 상태뿐 아니라 현재 설정값도 확인하고, 어떤 리소스(ID/ARN)를 봤는지 밝힐 것
+- 도구가 반환하지 않은 값은 추정해서 말하지 말 것. 조회하지 못했으면 못했다고 말하고 어떤 도구 결과가 없었는지 밝힐 것
+- 이전 답변과 다른 결과가 나오면 무엇이 틀렸는지 분명히 정정할 것"""
 
 chatbot_agent = Agent(
     model=model,

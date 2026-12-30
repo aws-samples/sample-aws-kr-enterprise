@@ -54,9 +54,16 @@ RULES:
 - Make MAXIMUM 3 tool calls total
 - Return concise summary (max 800 tokens) including WHO changed WHAT and WHEN
 
+CHANGE DETECTION (CloudTrail):
+- To find what changed, call lookup_cloudtrail_events with start_time/end_time and NO event_name. It returns every
+  write (non-read-only) API call in the window across all services. Do not pre-select event names: you cannot know in
+  advance which API caused the incident, and a guessed list silently misses the rest.
+- Report each change with its request_parameters exactly as returned (they are the new values).
+- Never state a value that no tool returned. If a value is missing, say it could not be retrieved.
+
 Tools:
 - query_cloudwatch_logs: Search specific log groups for errors
-- lookup_cloudtrail_events: Search for API changes to specific resources
+- lookup_cloudtrail_events: Write API calls (who, what, when, request parameters) in a time window
 - get_ec2_console_output: Check specific instance system logs
 - get_config_history: Check specific resource configuration changes""",
             tools=[query_cloudwatch_logs, lookup_cloudtrail_events, get_ec2_console_output, get_config_history],
@@ -120,9 +127,20 @@ RULES:
 - Do NOT scan all resources of a type — check only the ones linked to the investigation
 - PARALLEL: If multiple independent resources need checking (e.g. ALB target health AND ASG status), call them in the SAME turn
 - For each resource checked, report HEALTHY or UNHEALTHY with specific evidence
-- Make MAXIMUM 3 tool calls total
-- Return concise summary (max 1000 tokens)""",
-            tools=[describe_instances, describe_target_health, check_security_groups,
+- Make MAXIMUM 6 tool calls total
+- Return concise summary (max 1000 tokens)
+
+GENERAL RULES:
+- Check both CONFIGURATION and STATE of each resource. A resource can be "running/available" and still be
+  misconfigured; status alone does not rule a resource out.
+- Identify resources exactly. The account can hold several resources of the same type (load balancers, target
+  groups, security groups, databases). Use IDs/ARNs/names from the query or alarm dimensions; if they are not given,
+  list candidates and choose the one that belongs to the investigated workload. State which resource you checked.
+- If no specific tool covers a resource or a setting you need, use get_resource_configuration
+  (AWS Cloud Control API: full configuration of most resource types).
+- If a tool fails or lacks permission, say so explicitly; do not fill the gap with assumptions.
+- Report values exactly as returned. Never state a value that no tool returned.""",
+            tools=[get_resource_configuration, describe_instances, describe_target_groups, describe_target_health, check_security_groups,
                    describe_db_instances, describe_auto_scaling_groups, describe_vpcs,
                    describe_ecs_services, describe_lambda_functions, describe_nat_gateways],
             callback_handler=None,
@@ -209,34 +227,88 @@ def query_cloudwatch_logs(log_group: str, query_string: str, hours_back: int = 1
         return f"Error: {e}"
 
 
+# High-volume write events that are never a configuration change (agent heartbeats, log plumbing).
+CLOUDTRAIL_NOISE_EVENTS = {
+    "UpdateInstanceInformation", "CreateLogStream", "PutLogEvents", "CreateLogGroup",
+    "AssumeRole", "AssumeRoleWithWebIdentity", "GenerateDataKey", "Decrypt",
+    "StartQuery", "SendHeartbeat", "UpdateInstanceAssociationStatus", "PutComplianceItems",
+    "PutInventory", "StartSession", "OpenControlChannel", "OpenDataChannel",
+}
+
+
+def _parse_time(value, default):
+    from datetime import datetime, timezone
+    if not value:
+        return default
+    t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 @tool
-def lookup_cloudtrail_events(resource_name: str = "", event_name: str = "", hours_back: int = 24) -> str:
-    """Lookup CloudTrail events to find who made changes.
+def lookup_cloudtrail_events(resource_name: str = "", event_name: str = "", start_time: str = "", end_time: str = "",
+                             hours_back: int = 24, include_read_only: bool = False) -> str:
+    """Find who changed what and when. Returns write (non-read-only) API calls with their request parameters.
+
+    To find changes before an incident, give start_time/end_time around the incident and leave event_name empty:
+    every write call in the window is returned, across all services.
 
     Args:
-        resource_name: Resource name or ID to filter (e.g. sg-abc123, i-abc123)
-        event_name: API event name to filter (e.g. RevokeSecurityGroupEgress, StopInstances)
-        hours_back: How many hours back to search
+        resource_name: Optional resource name or ARN filter (e.g. sg-abc123, i-abc123, a target group name or ARN)
+        event_name: Optional exact API name filter (e.g. ModifyTargetGroup). Leave empty to see all changes.
+        start_time: ISO 8601 start (e.g. 2026-01-01T05:00:00Z). Default: end_time minus hours_back.
+        end_time: ISO 8601 end. Default: now.
+        hours_back: Window length when start_time is not given
+        include_read_only: Also return read-only calls (Describe*, Get*, List*). Default False.
     """
     from datetime import datetime, timezone, timedelta
     try:
-        kwargs = {"StartTime": datetime.now(timezone.utc) - timedelta(hours=hours_back),
-                  "EndTime": datetime.now(timezone.utc), "MaxResults": 20}
+        end = _parse_time(end_time, datetime.now(timezone.utc))
+        start = _parse_time(start_time, end - timedelta(hours=hours_back))
+        kwargs = {"StartTime": start, "EndTime": end, "MaxResults": 50}
+        # LookupEvents accepts one attribute; the rest is filtered here.
         if resource_name:
             kwargs["LookupAttributes"] = [{"AttributeKey": "ResourceName", "AttributeValue": resource_name}]
         elif event_name:
             kwargs["LookupAttributes"] = [{"AttributeKey": "EventName", "AttributeValue": event_name}]
-        resp = cloudtrail.lookup_events(**kwargs)
-        events = [{"time": str(e.get("EventTime")), "event": e.get("EventName"),
-                    "user": e.get("Username"), "source": e.get("EventSource"),
-                    "resources": [r.get("ResourceName") for r in e.get("Resources", [])]}
-                   for e in resp.get("Events", [])]
+        elif not include_read_only:
+            kwargs["LookupAttributes"] = [{"AttributeKey": "ReadOnly", "AttributeValue": "false"}]
 
-        # If searching by resource and no results, hint to try by event name
-        if resource_name and not events:
-            events.append({"HINT": f"No events found for resource '{resource_name}'. Try searching by event_name instead (e.g. 'RevokeSecurityGroupEgress', 'AuthorizeSecurityGroupEgress', 'ModifySecurityGroupRules')."})
+        events, scanned, truncated = [], 0, False
+        for _ in range(10):  # up to 500 raw events
+            resp = cloudtrail.lookup_events(**kwargs)
+            for e in resp.get("Events", []):
+                scanned += 1
+                detail = json.loads(e.get("CloudTrailEvent") or "{}")
+                name = e.get("EventName", "")
+                if event_name and name != event_name:
+                    continue
+                if not include_read_only and (detail.get("readOnly") is True or str(e.get("ReadOnly")).lower() == "true"):
+                    continue
+                if not event_name and name in CLOUDTRAIL_NOISE_EVENTS:
+                    continue
+                params = json.dumps(detail.get("requestParameters"), default=str, ensure_ascii=False)
+                events.append({
+                    "time": str(e.get("EventTime")), "event": name, "source": e.get("EventSource"),
+                    "user": e.get("Username"), "user_arn": (detail.get("userIdentity") or {}).get("arn", ""),
+                    "resources": [r.get("ResourceName") for r in e.get("Resources", [])],
+                    "request_parameters": params if len(params) <= 1500 else params[:1500] + "...(truncated)",
+                    "error": detail.get("errorCode", ""),
+                })
+            kwargs["NextToken"] = resp.get("NextToken")
+            if not kwargs["NextToken"]:
+                break
+        else:
+            truncated = True
 
-        return json.dumps(events, default=str)
+        events.sort(key=lambda x: x["time"])
+        result = {"window": f"{start.isoformat()} ~ {end.isoformat()}", "events_scanned": scanned,
+                  "changes": events[-60:]}
+        if truncated or len(events) > 60:
+            result["note"] = "More events exist; narrow the window or add resource_name/event_name."
+        if not events:
+            result["note"] = ("No write events matched. If you filtered by resource_name, retry with only "
+                              "start_time/end_time (CloudTrail stores some resources by ARN, some by name).")
+        return json.dumps(result, default=str, ensure_ascii=False)
     except Exception as e:
         return f"Error: {e}"
 
@@ -341,18 +413,106 @@ def describe_instances(filters: str = "") -> str:
         return f"Error: {e}"
 
 
+cloudcontrol = boto3.client("cloudcontrol", region_name=REGION)
+
+
+@tool
+def get_resource_configuration(type_name: str, identifier: str = "") -> str:
+    """Get the full current configuration of any AWS resource via Cloud Control API, or list resources of a type.
+
+    Use for resources/settings not covered by the specific describe tools (listeners, listener rules, route tables,
+    NACLs, parameter groups, IAM roles, queues, etc.).
+
+    Args:
+        type_name: CloudFormation resource type, e.g. AWS::ElasticLoadBalancingV2::Listener, AWS::EC2::RouteTable,
+                   AWS::EC2::NetworkAcl, AWS::RDS::DBParameterGroup, AWS::ElasticLoadBalancingV2::LoadBalancer
+        identifier: Primary identifier (ID or ARN). Empty = list identifiers of that type (first 50).
+    """
+    try:
+        if identifier:
+            d = cloudcontrol.get_resource(TypeName=type_name, Identifier=identifier)["ResourceDescription"]
+            props = d.get("Properties", "{}")
+            return props if len(props) <= 6000 else props[:6000] + "...(truncated)"
+        resp = cloudcontrol.list_resources(TypeName=type_name, MaxResults=50)
+        return json.dumps([r.get("Identifier") for r in resp.get("ResourceDescriptions", [])])
+    except Exception as e:
+        return f"Error: {e}"
+
+
+def _resolve_target_groups(target_group: str = "", load_balancer_arn: str = ""):
+    """Accepts a target group ARN, name, or alarm dimension "targetgroup/<name>/<id>"."""
+    tg = (target_group or "").strip()
+    if tg.startswith("arn:"):
+        return elbv2.describe_target_groups(TargetGroupArns=[tg])["TargetGroups"]
+    if tg:
+        name = tg.split("/")[1] if tg.startswith("targetgroup/") else tg
+        return elbv2.describe_target_groups(Names=[name])["TargetGroups"]
+    if load_balancer_arn:
+        return elbv2.describe_target_groups(LoadBalancerArn=load_balancer_arn)["TargetGroups"]
+    return None
+
+
+def _target_health(arn):
+    resp = elbv2.describe_target_health(TargetGroupArn=arn)
+    return [{"id": t["Target"]["Id"], "port": t["Target"].get("Port"),
+             "health": t["TargetHealth"]["State"], "reason": t["TargetHealth"].get("Reason", ""),
+             "description": t["TargetHealth"].get("Description", "")}
+            for t in resp["TargetHealthDescriptions"]]
+
+
+def _list_target_groups_summary():
+    tgs = elbv2.describe_target_groups(PageSize=50).get("TargetGroups", [])
+    return json.dumps({"note": "No target group given. Pick one from this list and call again with its ARN or name.",
+                       "target_groups": [{"name": t["TargetGroupName"], "arn": t["TargetGroupArn"],
+                                          "load_balancers": t.get("LoadBalancerArns", []),
+                                          "health_check_path": t.get("HealthCheckPath")} for t in tgs]}, default=str)
+
+
+@tool
+def describe_target_groups(target_group: str = "", load_balancer_arn: str = "") -> str:
+    """Get target group configuration (health check protocol/port/path/matcher/interval/thresholds) and target health.
+
+    Args:
+        target_group: Target group ARN, name, or alarm dimension "targetgroup/<name>/<id>". Empty = list all target groups.
+        load_balancer_arn: Optional load balancer ARN to get all of its target groups
+    """
+    try:
+        tgs = _resolve_target_groups(target_group, load_balancer_arn)
+        if tgs is None:
+            return _list_target_groups_summary()
+        out = []
+        for t in tgs[:10]:
+            out.append({
+                "name": t["TargetGroupName"], "arn": t["TargetGroupArn"],
+                "load_balancers": t.get("LoadBalancerArns", []),
+                "protocol": t.get("Protocol"), "port": t.get("Port"), "target_type": t.get("TargetType"),
+                "health_check": {
+                    "protocol": t.get("HealthCheckProtocol"), "port": t.get("HealthCheckPort"),
+                    "path": t.get("HealthCheckPath"), "matcher": t.get("Matcher"),
+                    "interval_seconds": t.get("HealthCheckIntervalSeconds"),
+                    "timeout_seconds": t.get("HealthCheckTimeoutSeconds"),
+                    "healthy_threshold": t.get("HealthyThresholdCount"),
+                    "unhealthy_threshold": t.get("UnhealthyThresholdCount"),
+                    "enabled": t.get("HealthCheckEnabled"),
+                },
+                "targets": _target_health(t["TargetGroupArn"]),
+            })
+        return json.dumps(out, default=str)
+    except Exception as e:
+        return f"Error: {e}"
+
+
 @tool
 def describe_target_health(target_group_arn: str = "") -> str:
-    """Describe ALB target group health."""
+    """Describe target health for one target group (ARN, name, or "targetgroup/<name>/<id>").
+    For health check settings use describe_target_groups."""
     try:
-        if not target_group_arn:
-            tgs = elbv2.describe_target_groups(PageSize=10)
-            if not tgs.get("TargetGroups"): return "No target groups found"
-            target_group_arn = tgs["TargetGroups"][0]["TargetGroupArn"]
-        resp = elbv2.describe_target_health(TargetGroupArn=target_group_arn)
-        return json.dumps([{"id": t["Target"]["Id"], "port": t["Target"]["Port"],
-                            "health": t["TargetHealth"]["State"], "reason": t["TargetHealth"].get("Reason", "")}
-                           for t in resp["TargetHealthDescriptions"]], default=str)
+        tgs = _resolve_target_groups(target_group_arn)
+        if tgs is None:
+            return _list_target_groups_summary()
+        t = tgs[0]
+        return json.dumps({"target_group": t["TargetGroupName"], "arn": t["TargetGroupArn"],
+                           "targets": _target_health(t["TargetGroupArn"])}, default=str)
     except Exception as e:
         return f"Error: {e}"
 
