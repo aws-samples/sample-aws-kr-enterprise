@@ -183,6 +183,7 @@ export class AiopsPlatformStack extends cdk.Stack {
             "autoscaling:SetDesiredCapacity", "autoscaling:SuspendProcesses", "autoscaling:ResumeProcesses",
             "rds:RebootDBInstance", "rds:FailoverDBCluster",
             "elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets",
+            "elasticloadbalancing:ModifyTargetGroup",
             "ecs:UpdateService", "ecs:StopTask",
             "lambda:UpdateFunctionConfiguration",
             "route53:ChangeResourceRecordSets",

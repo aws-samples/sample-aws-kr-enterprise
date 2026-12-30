@@ -12,7 +12,7 @@ CloudWatch 알람이 발생하면 EventBridge → SQS를 통해 Orchestrator Lam
 - **Reflexion 패턴**: Collector → Writer → Reviewer 순환 구조로 리포트 품질을 자체 검증, 최대 3회 반복
 - **Agent as Tools**: 4개 Specialist Agent(Logs, Metrics, Infrastructure, Knowledge)를 tool로 호출하는 계층적 에이전트 구조
 - **사용자 승인 후 실행**: AI가 CLI 명령어 + Python 코드를 제시, 사용자가 확인 후 승인하면 Executor Agent가 실행
-- **안전한 조치**: 14개 Write API만 허용, 파괴적 API(`TerminateInstances`, `DeleteDBInstance`, `iam:*` 등) 완전 차단
+- **안전한 조치**: 16개 조치 도구(특정 Write API)만 허용, 파괴적 API(`TerminateInstances`, `DeleteDBInstance`, `iam:*` 등) 완전 차단
 - **워크로드 독립**: AIOps 플랫폼과 워크로드 간 결합 없음, DynamoDB 등록 기반으로 알람 prefix 매칭
 - **RAG 기반 지식 검색**: Bedrock Knowledge Base + OpenSearch Serverless로 런북/아키텍처 문서 검색
 - **WebSocket 채팅**: timeout 제한 없는 WebSocket API로 복잡한 분석도 가능, AgentCore Memory로 대화 기억
@@ -107,7 +107,7 @@ EventBridge ──► SQS Queue ──► Orchestrator Lambda (concurrency 5)
 │                                                                 │
 │  ┌─ Executor Agent ───────────────────────────────────────────┐ │
 │  │  Infrastructure Agent (실행 전/후 상태 확인)               │ │
-│  │  Remediation Agent (14개 AWS 조작 도구)                    │ │
+│  │  Remediation Agent (16개 AWS 조작 도구)                    │ │
 │  └────────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -329,6 +329,7 @@ aiops-demo/
 | `suspend_asg_processes` / `resume_asg_processes` | ASG | 프로세스 일시중지/재개 |
 | `reboot_db_instance` | RDS | DB 인스턴스 재부팅 |
 | `register_targets` / `deregister_targets` | ALB | Target 등록/해제 |
+| `modify_target_group_health_check` | ALB | Target Group 헬스체크 설정(경로·포트·프로토콜·matcher·임계값) 변경 |
 | `update_ecs_service` / `stop_ecs_task` | ECS | 서비스 업데이트/태스크 중지 |
 | `update_lambda_config` | Lambda | Memory/Timeout 변경 |
 | `set_alarm_state` | CloudWatch | 알람 상태 리셋 |
@@ -411,6 +412,7 @@ aiops-demo/
 - **인증 범위**: API Gateway가 토큰을 검증하고, 쓰기 API는 Lambda에서 `approvers` 그룹을 확인합니다. WebSocket은 연결 시점에만 토큰을 검증하므로 이미 열린 연결은 로그아웃 후에도 API Gateway 연결 제한(최대 2시간)까지 유지됩니다
 - **WebSocket 토큰 전달**: 브라우저 WebSocket은 헤더를 설정할 수 없어 ID 토큰을 `token` 쿼리 파라미터로 보냅니다. WebSocket access logging에 쿼리 문자열을 기록하지 마세요
 - **승인 권한 단위**: `approvers` 그룹은 모든 워크로드에 대해 승인할 수 있습니다(워크로드별 권한 분리 없음)
+- **자동 실행 불가 조치**: 권장 조치가 조치 도구로 실행할 수 없는 작업이면 `MANUAL`(수동 조치 필요)로 표시되고 승인 버튼이 나오지 않습니다. 실행 중 지원하지 않는 작업으로 판명돼도 `MANUAL`로 바뀌며 재시도할 수 없습니다
 - **조치 승인**: 같은 조치는 한 번만 실행됩니다. 이미 실행 중이거나 완료된 조치를 다시 승인하면 409를 반환하며, `FAILED` 상태만 재시도할 수 있습니다. 승인자와 승인 시각은 리포트의 해당 조치에 `approved_by`, `approved_at`으로 기록됩니다
 - **로그아웃**: 로컬 토큰을 지우고 refresh 토큰 폐기를 요청하며 채팅 WebSocket을 닫습니다. 이미 발급된 ID 토큰은 만료(1시간)까지 유효합니다
 - **채팅 메모리 공유**: AgentCore Memory는 사용자별로 분리되지 않습니다(고정 actor `user`, 장기 기억 전체 검색). 로그인 사용자 간 대화 기억이 섞일 수 있으므로 신뢰된 운영자만 사용자로 등록하세요

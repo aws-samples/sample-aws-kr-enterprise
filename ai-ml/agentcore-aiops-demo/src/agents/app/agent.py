@@ -9,7 +9,7 @@ from strands.multiagent import GraphBuilder
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 
 from tools import (logs_agent, metrics_agent, infrastructure_agent, knowledge_agent,
-                    remediation_agent, query_reports, query_alarms)
+                    remediation_agent, query_reports, query_alarms, remediation_capabilities)
 
 MODEL_ID = os.environ.get("MODEL_ID", "global.anthropic.claude-sonnet-4-6")
 REGION = os.environ.get("AWS_REGION", "ap-northeast-2")
@@ -112,6 +112,7 @@ Return ONLY valid JSON (no markdown, no code fences, no explanation):
       "command": "aws cli WRITE command with real resource IDs",
       "code": "boto3 Python WRITE code with real resource IDs",
       "risk_level": "LOW|MEDIUM|HIGH",
+      "executable": true,
       "status": "PENDING_APPROVAL"
     }
   ]
@@ -139,7 +140,16 @@ CRITICAL rules for recommended_actions:
 - DO NOT add preventive measures, monitoring improvements, or optimizations
 - If the root cause is client-side traffic (not infrastructure), recommended_actions SHOULD BE EMPTY — there is nothing to fix on the infrastructure side
 - command and code MUST use real resource IDs from the investigation data — NEVER use placeholders
-- If the root cause is a configuration change, the action should REVERSE that specific change"""
+- If the root cause is a configuration change, the action should REVERSE that specific change
+
+EXECUTABILITY:
+After approval, actions are executed ONLY through these remediation tools:
+__CAPS__
+- If the action can be done with one of these tools: "executable": true, "status": "PENDING_APPROVAL".
+- Otherwise still recommend it (with the exact CLI command for a human), but set "executable": false and
+  "status": "MANUAL". Never mark an action executable when no listed tool can perform it."""
+
+WRITER_PROMPT = WRITER_PROMPT.replace("__CAPS__", remediation_capabilities())
 
 # --- Reviewer Agent prompt ---
 REVIEWER_PROMPT = """You are an RCA Report Quality Reviewer. Evaluate the RCA report against these criteria:
@@ -165,6 +175,8 @@ REVIEWER_PROMPT = """You are an RCA Report Quality Reviewer. Evaluate the RCA re
    - FAIL if any action is preventive/optimization rather than remediation
    - If root cause is client-side traffic, recommended_actions SHOULD BE EMPTY — FAIL if actions are included
 5. ACTIONS - CORRECTNESS: Do the commands actually reverse/fix the identified root cause?
+6. ACTIONS - EXECUTABILITY: FAIL if an action marked "executable": true cannot be performed by the remediation
+   tools listed in the writer instructions (it must be "executable": false, "status": "MANUAL").
 
 Respond in this EXACT format:
 VERDICT: PASS or FAIL
@@ -325,8 +337,11 @@ Execution steps:
 4. Execute the corrected command via remediation_agent
 5. Use infrastructure_agent to verify the fix was applied (before/after comparison)
 
+If the action needs an operation that remediation_agent has no tool for, do not try workarounds: return
+status "UNSUPPORTED" (the action will be shown as a manual step and cannot be retried).
+
 Return the execution result as JSON:
-{"action_id": "...", "status": "COMPLETED" or "FAILED", "result": "what was done", "before": "state before", "after": "state after", "adjustments": "any parameter adjustments made and why"}
+{"action_id": "...", "status": "COMPLETED" or "FAILED" or "UNSUPPORTED", "result": "what was done", "before": "state before", "after": "state after", "adjustments": "any parameter adjustments made and why"}
 
 CRITICAL SAFETY RULES:
 - NEVER modify resource identifiers (IDs, ARNs, names)
@@ -458,6 +473,10 @@ def _rca_background(task_id, prompt, payload):
         if not isinstance(parsed, dict):
             parsed = {"summary": "RCA 분석이 완료되었으나 리포트 형식 변환에 실패했습니다.", "timeline": [], "root_cause": {"description": "리포트 파싱 실패 — 원본 데이터를 확인하세요.", "evidence": [str(parsed)[:300]], "confidence": "LOW"}, "impact": {}, "recommended_actions": []}
 
+        # Actions the executor cannot perform are shown as manual steps (no approve button).
+        for a in parsed.get("recommended_actions", []) or []:
+            if isinstance(a, dict) and (a.get("executable") is False or a.get("status") == "MANUAL"):
+                a["executable"], a["status"] = False, "MANUAL"
         report_data = {
             "report_id": report_id, "created_at": created_at, "workload": workload_name,
             "alarm": alarm_data, **parsed, "status": "PENDING",
@@ -513,7 +532,9 @@ def _executor_background(task_id, prompt, payload):
                          tools=[remediation_agent, infrastructure_agent], callback_handler=None)
         result_text = str(executor(prompt))
         # Check if agent reported failure in its response
-        if "FAILED" in result_text.upper() and "COMPLETED" not in result_text.upper():
+        if re.search(r'"status"\s*:\s*"UNSUPPORTED"', result_text):
+            exec_status = "MANUAL"  # permanent: no executor tool for this operation, retry would fail again
+        elif "FAILED" in result_text.upper() and "COMPLETED" not in result_text.upper():
             exec_status = "FAILED"
         else:
             exec_status = "COMPLETED"
@@ -530,7 +551,7 @@ def _executor_background(task_id, prompt, payload):
                 a["status"] = exec_status
                 a["execution_result"] = result_text[:2000]
                 break
-        all_done = all(a.get("status") in ("COMPLETED", "FAILED", "PENDING_APPROVAL") for a in rd.get("recommended_actions", []))
+        all_done = all(a.get("status") in ("COMPLETED", "FAILED", "PENDING_APPROVAL", "MANUAL") for a in rd.get("recommended_actions", []))
         report_status = "RESOLVED" if all_done and any(a.get("status") == "COMPLETED" for a in rd.get("recommended_actions", [])) else item.get("status", "APPROVED")
         reports_table.update_item(
             Key={"report_id": report_id},

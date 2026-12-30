@@ -138,6 +138,8 @@ function ActionCard({ action, reportId, onUpdate }) {
           {(displayStatus === "PENDING_APPROVAL" || displayStatus === "FAILED")
             ? <Button variant="contained" size="small" onClick={approve} disabled={loading} color={displayStatus === "FAILED" ? "error" : "primary"}
                 data-testid={`approve-${action.action_id}`}>{loading ? "실행 중..." : displayStatus === "FAILED" ? "재시도" : "승인 및 실행"}</Button>
+            : displayStatus === "MANUAL"
+            ? <Chip label="수동 조치 필요" size="small" color="warning" variant="outlined" data-testid={`manual-${action.action_id}`} />
             : displayStatus === "EXECUTING"
             ? <Chip label="실행 중..." size="small" color="secondary" />
             : <Chip label={displayStatus} size="small" color={statusColors[displayStatus] || "default"} />}

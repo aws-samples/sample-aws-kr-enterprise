@@ -190,12 +190,7 @@ def remediation_agent(action_description: str, parameters: str) -> str:
         agent = Agent(
             model=model,
             system_prompt="You are a Remediation Agent. Execute ONLY the specific approved action described. Record before/after state. Return execution results.",
-            tools=[reboot_instance, start_instance, stop_instance,
-                   modify_security_group_ingress, modify_security_group_egress,
-                   set_asg_capacity, suspend_asg_processes, resume_asg_processes,
-                   reboot_db_instance, register_targets, deregister_targets,
-                   update_ecs_service, stop_ecs_task, update_lambda_config,
-                   set_alarm_state],
+            tools=remediation_tools(),
             callback_handler=None,
         )
         return str(agent(f"Execute: {action_description}\nParameters: {parameters}"))
@@ -800,6 +795,39 @@ def deregister_targets(target_group_arn: str, targets: str) -> str:
         return f"Error: {e}"
 
 @tool
+def modify_target_group_health_check(target_group_arn: str, path: str = "", port: str = "", protocol: str = "",
+                                     matcher_http_code: str = "", interval_seconds: int = 0, timeout_seconds: int = 0,
+                                     healthy_threshold: int = 0, unhealthy_threshold: int = 0) -> str:
+    """Change ALB target group health check settings. Only the arguments you pass are changed.
+
+    Args:
+        target_group_arn: Target group ARN
+        path: Health check path (e.g. /health)
+        port: "traffic-port" or a port number
+        protocol: HTTP or HTTPS
+        matcher_http_code: Success codes (e.g. "200" or "200-299")
+        interval_seconds, timeout_seconds, healthy_threshold, unhealthy_threshold: 0 = unchanged
+    """
+    kwargs = {"TargetGroupArn": target_group_arn}
+    if path: kwargs["HealthCheckPath"] = path
+    if port: kwargs["HealthCheckPort"] = str(port)
+    if protocol: kwargs["HealthCheckProtocol"] = protocol
+    if matcher_http_code: kwargs["Matcher"] = {"HttpCode": matcher_http_code}
+    if interval_seconds: kwargs["HealthCheckIntervalSeconds"] = interval_seconds
+    if timeout_seconds: kwargs["HealthCheckTimeoutSeconds"] = timeout_seconds
+    if healthy_threshold: kwargs["HealthyThresholdCount"] = healthy_threshold
+    if unhealthy_threshold: kwargs["UnhealthyThresholdCount"] = unhealthy_threshold
+    if len(kwargs) == 1:
+        return "Error: no health check setting given"
+    try:
+        tg = elbv2.modify_target_group(**kwargs)["TargetGroups"][0]
+        return (f"Success: health check of {target_group_arn} is now {tg.get('HealthCheckProtocol')} "
+                f"port={tg.get('HealthCheckPort')} path={tg.get('HealthCheckPath')} matcher={tg.get('Matcher')}")
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@tool
 def update_ecs_service(cluster: str, service: str, desired_count: int) -> str:
     """Update ECS service desired count."""
     try:
@@ -884,3 +912,27 @@ def query_alarms(alarm_prefix: str = "", include_history: bool = False) -> str:
         return json.dumps(result, default=str, ensure_ascii=False)
     except Exception as e:
         return f"Error: {e}"
+
+
+# ========================================================================
+# Remediation capability catalog (single source for the executor and the RCA writer)
+# ========================================================================
+
+def remediation_tools():
+    return [reboot_instance, start_instance, stop_instance,
+            modify_security_group_ingress, modify_security_group_egress,
+            set_asg_capacity, suspend_asg_processes, resume_asg_processes,
+            reboot_db_instance, register_targets, deregister_targets, modify_target_group_health_check,
+            update_ecs_service, stop_ecs_task, update_lambda_config,
+            set_alarm_state]
+
+
+def remediation_capabilities() -> str:
+    """One line per executable remediation tool, generated from the tool definitions."""
+    lines = []
+    for t in remediation_tools():
+        spec = getattr(t, "tool_spec", None) or {}
+        name = spec.get("name") or getattr(t, "__name__", str(t))
+        desc = (spec.get("description") or getattr(t, "__doc__", "") or "").strip().splitlines()[0]
+        lines.append(f"- {name}: {desc}")
+    return "\n".join(lines)

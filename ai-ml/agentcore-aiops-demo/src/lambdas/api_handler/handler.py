@@ -276,6 +276,8 @@ def _approve_action(rid, event):
             break
     if action is None:
         return _resp(404, {"error": "Action not found"})
+    if action.get("status") == "MANUAL" or action.get("executable") is False:
+        return _resp(409, {"error": "This action cannot be executed automatically; apply it manually"})
 
     # Single-winner transition to EXECUTING: a double click, a retry, or a second approver
     # cannot start the executor twice for the same action.
