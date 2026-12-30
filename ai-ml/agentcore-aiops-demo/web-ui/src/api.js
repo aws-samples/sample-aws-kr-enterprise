@@ -1,9 +1,22 @@
+import { getIdToken, signOut } from "./auth";
+
 const API_BASE = process.env.REACT_APP_API_URL || "/api";
 
+// Authenticated fetch for the REST API. Do not use for S3 presigned URLs.
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, { headers: { "Content-Type": "application/json" }, ...options });
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || e.message || res.statusText || `HTTP ${res.status}`); }
-  return res.json();
+  const token = await getIdToken();
+  if (!token) { signOut(); throw new Error("로그인이 필요합니다."); }
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}), Authorization: token },
+  });
+  if (res.status === 401) { signOut(); throw new Error("세션이 만료되었습니다. 다시 로그인하세요."); }
+  const ct = res.headers.get("content-type") || "";
+  // CloudFront rewrites API 403/404 to index.html (HTTP 200), so a non-JSON body means the request was rejected.
+  if (!ct.includes("json")) throw new Error("요청이 거부되었거나 찾을 수 없습니다 (권한 또는 경로 확인).");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.message || res.statusText || `HTTP ${res.status}`);
+  return body;
 }
 
 export const api = {
@@ -27,24 +40,5 @@ export const api = {
 
   // Status & Chat
   getStatus: () => request("/status"),
-  chat: async (message, sessionId) => {
-    const res = await fetch(`${API_BASE}/chat`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, session_id: sessionId }),
-    });
-    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || e.message || `HTTP ${res.status}`); }
-    const ct = res.headers.get("content-type") || "";
-    if (ct.includes("text/event-stream")) {
-      const text = await res.text();
-      let response = "", sid = sessionId;
-      const lines = text.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i].startsWith("event: response") && lines[i+1]?.startsWith("data: ")) response = lines[i+1].slice(6);
-        if (lines[i].startsWith("event: error") && lines[i+1]?.startsWith("data: ")) response = `⚠️ ${lines[i+1].slice(6)}`;
-        if (lines[i].startsWith("event: done") && lines[i+1]?.startsWith("data: ")) { try { sid = JSON.parse(lines[i+1].slice(6)).session_id || sid; } catch {} }
-      }
-      return { response, session_id: sid };
-    }
-    return res.json();
-  },
+  chat: (message, sessionId) => request("/chat", { method: "POST", body: JSON.stringify({ message, session_id: sessionId }) }),
 };

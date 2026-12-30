@@ -388,6 +388,19 @@ def _save_to_memory(session_id: str, user_msg: str, assistant_msg: str):
 app = BedrockAgentCoreApp()
 
 
+def _is_slack_webhook(url) -> bool:
+    """Same rule as the API handler: https, host hooks.slack.com, no port or credentials."""
+    from urllib.parse import urlparse
+    if not isinstance(url, str):
+        return False
+    try:
+        u = urlparse(url.strip())
+        port = u.port
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.hostname == "hooks.slack.com" and port is None and not u.username and not u.password
+
+
 def _rca_background(task_id, prompt, payload):
     """Background thread: run RCA Graph, update DDB, send notifications."""
     import boto3
@@ -452,7 +465,10 @@ def _rca_background(task_id, prompt, payload):
         alarm_name = alarm_data.get("name", "")
         msg = f"AIOps Alert — {alarm_name}\n\n{report_data.get('summary', '')}\n\n📋 리포트 보기: {os.environ.get('WEB_URL', '')}/reports/{report_id}"
         slack_url = notification.get("slack_webhook", "")
-        if slack_url:
+        if slack_url and not _is_slack_webhook(slack_url):
+            # Values stored before URL validation existed are re-checked here and never sent.
+            print(f"Notification skipped: slack_webhook is not an https://hooks.slack.com URL (report {report_id})", flush=True)
+        elif slack_url:
             urlopen(Request(slack_url, data=json.dumps({"text": msg}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
     except Exception:
         pass

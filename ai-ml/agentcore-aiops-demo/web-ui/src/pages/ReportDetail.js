@@ -26,7 +26,8 @@ export default function ReportDetail() {
       <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
         <Typography variant="h4" fontWeight={600}>RCA 리포트</Typography>
         <Button variant="outlined" color="error" size="small" onClick={async () => {
-          if (window.confirm("이 리포트를 삭제하시겠습니까?")) { await api.deleteReport(id); navigate("/"); }
+          if (!window.confirm("이 리포트를 삭제하시겠습니까?")) return;
+          try { await api.deleteReport(id); navigate("/"); } catch (e) { alert(e.message); }
         }}>삭제</Button>
       </Stack>
       <Stack direction="row" spacing={2} alignItems="center" sx={{ mb: 3 }} flexWrap="wrap">

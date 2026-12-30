@@ -17,6 +17,7 @@ CloudWatch 알람이 발생하면 EventBridge → SQS를 통해 Orchestrator Lam
 - **RAG 기반 지식 검색**: Bedrock Knowledge Base + OpenSearch Serverless로 런북/아키텍처 문서 검색
 - **WebSocket 채팅**: timeout 제한 없는 WebSocket API로 복잡한 분석도 가능, AgentCore Memory로 대화 기억
 - **실시간 알림**: RCA 완료 시 Slack(Webhook) 자동 발송
+- **인증 기본 적용**: REST API와 WebSocket 연결은 Amazon Cognito 로그인을 요구하며, 상태를 바꾸는 작업은 `approvers` 그룹만 수행 가능
 
 ## 기술 스택
 
@@ -24,6 +25,7 @@ CloudWatch 알람이 발생하면 EventBridge → SQS를 통해 Orchestrator Lam
 |------|------|
 | Frontend | React 18, MUI 7, react-router-dom 6, react-markdown (GFM) |
 | Backend API | API Gateway (REST + WebSocket), Lambda (Python 3.12) |
+| Auth | Amazon Cognito User Pool (REST: Cognito authorizer, WebSocket: Lambda authorizer) |
 | Agent Runtime | Strands Agents, Bedrock AgentCore Runtime (Docker arm64) |
 | LLM | Claude Sonnet 4.6 (`global.anthropic.claude-sonnet-4-6`) |
 | RAG | Bedrock Knowledge Base, Amazon Titan Embed v2, OpenSearch Serverless |
@@ -140,6 +142,8 @@ Outputs:
   AiopsPlatformStack.WebUrl = https://xxxx.cloudfront.net
   AiopsPlatformStack.ApiUrl = https://xxxx.execute-api.ap-northeast-2.amazonaws.com/prod/
   AiopsPlatformStack.WsUrl = wss://xxxx.execute-api.ap-northeast-2.amazonaws.com/prod
+  AiopsPlatformStack.UserPoolId = ap-northeast-2_xxxxxxxxx
+  AiopsPlatformStack.UserPoolClientId = xxxxxxxxxxxxxxxxxxxxxxxxxx
   AiopsPlatformStack.KnowledgeBaseId = XXXXXXXXXX
   AiopsPlatformStack.AgentRuntimeArn = arn:aws:bedrock-agentcore:ap-northeast-2:xxxx:runtime/aiops_demo_agent-xxxx
 ```
@@ -153,7 +157,37 @@ Outputs:
 - CloudFront + S3 (Web UI 자동 빌드/배포)
 - ECR + CodeBuild (Agent 컨테이너 자동 빌드)
 
-#### 2. Sample App (선택 — 데모용)
+#### 2. 사용자 생성 (필수)
+
+> ⚠️ **보안 주의**: 이 데모의 Executor Agent는 승인된 조치를 실제 AWS 계정에서 실행합니다(Security Group 변경, 인스턴스 중지 등). 인증을 비활성화하거나 우회하지 마세요. 데모가 끝나면 [정리](#정리) 절차로 스택을 삭제하세요.
+
+셀프 회원가입은 비활성화되어 있습니다. 관리자가 사용자를 직접 만듭니다.
+
+```bash
+export AWS_DEFAULT_REGION=ap-northeast-2
+POOL_ID=$(aws cloudformation describe-stacks --stack-name AiopsPlatformStack \
+  --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+
+# 사용자 생성 (임시 비밀번호는 첫 로그인 시 Web UI에서 변경)
+aws cognito-idp admin-create-user --user-pool-id $POOL_ID --username user@example.com \
+  --user-attributes Name=email,Value=user@example.com Name=email_verified,Value=true \
+  --temporary-password 'Temp-Passw0rd-123' --message-action SUPPRESS
+
+# 조치 승인·워크로드 수정·문서 업로드·삭제 권한이 필요한 사용자만 approvers 그룹에 추가
+aws cognito-idp admin-add-user-to-group --user-pool-id $POOL_ID --username user@example.com --group-name approvers
+```
+
+| 권한 | 로그인 사용자 | `approvers` 그룹 |
+|------|:---:|:---:|
+| 대시보드·리포트·워크로드·문서 조회, 채팅 | ✅ | ✅ |
+| 조치 승인, 워크로드 등록/수정/삭제, 문서 업로드/삭제, KB 동기화, 리포트 삭제 | ❌ (403) | ✅ |
+
+- 비밀번호 정책: 12자 이상, 대문자·소문자·숫자 포함
+- 그룹 변경은 다음 로그인(또는 최대 1시간 후 토큰 갱신) 시 반영됩니다
+- 토큰 유효기간: ID/Access 1시간, Refresh 1일 (이후 재로그인)
+- 기존 배포를 업데이트하는 경우에도 사용자를 새로 만들어야 Web UI에 접속할 수 있습니다
+
+#### 3. Sample App (선택 — 데모용)
 
 ```bash
 AWS_DEFAULT_REGION=ap-northeast-2 npx aws-cdk deploy AiopsSampleAppStack --require-approval never
@@ -187,6 +221,8 @@ AWS_DEFAULT_REGION=ap-northeast-2 npx aws-cdk deploy AiopsSampleAppStack --requi
 - AgentCore Memory 연동 (단기: 최근 6턴, 장기: 시맨틱 추출)
 
 ## API 엔드포인트
+
+모든 REST 요청은 `Authorization: <Cognito ID 토큰>` 헤더가 필요합니다(없거나 만료되면 401, 서명이 잘못되면 403). POST/PUT/DELETE는 `/api/chat`을 제외하고 `approvers` 그룹이 필요합니다(아니면 403). 이미 실행 중이거나 완료된 조치를 승인하면 409입니다. WebSocket은 `wss://.../prod?token=<ID 토큰>`으로 연결합니다.
 
 | Method | Path | 설명 |
 |--------|------|------|
@@ -226,6 +262,8 @@ aiops-demo/
 │   │   │   └── handler.py
 │   │   ├── ws_handler/             # WebSocket 채팅 핸들러
 │   │   │   └── handler.py
+│   │   ├── ws_authorizer/          # WebSocket $connect Cognito 토큰 검증 (Node.js)
+│   │   │   └── index.mjs
 │   │   └── oss_index_creator/      # OpenSearch 인덱스 생성 (Custom Resource)
 │   │       └── handler.py
 │   └── agents/app/                 # Strands Agents (AgentCore Runtime)
@@ -236,8 +274,11 @@ aiops-demo/
 ├── web-ui/                         # React SPA (MUI, 한국어)
 │   ├── src/
 │   │   ├── App.js                  # 라우팅 + 레이아웃
-│   │   ├── api.js                  # API 클라이언트
+│   │   ├── api.js                  # API 클라이언트 (ID 토큰 첨부)
+│   │   ├── auth.js                 # Cognito 로그인/세션
+│   │   ├── config.js               # 배포 시 생성되는 /config.json 로드
 │   │   └── pages/
+│   │       ├── Login.js            # 로그인 + 첫 로그인 비밀번호 변경
 │   │       ├── Dashboard.js        # 알람 상태, 최근 리포트
 │   │       ├── Workloads.js        # 워크로드 등록/관리
 │   │       ├── WorkloadDetail.js   # 상세 + 문서 업로드
@@ -311,7 +352,8 @@ aiops-demo/
 - **AgentCore**: Runtime + Endpoint + Memory (30일 보관, 시맨틱 장기 기억)
 - **ECR + CodeBuild**: Agent 컨테이너 자동 빌드/배포 (Custom Resource)
 - **Lambda**: Orchestrator (30s, concurrency 5), API Handler (120s), WS Handler (300s)
-- **API Gateway**: REST (CORS 전체 허용) + WebSocket (sendMessage 라우트)
+- **Cognito**: User Pool (셀프 회원가입 비활성화), Web 클라이언트(SRP), `approvers` 그룹
+- **API Gateway**: REST (모든 메서드 Cognito authorizer, stage throttling 10 rps / burst 20) + WebSocket (`$connect` Lambda authorizer, sendMessage 라우트)
 - **EventBridge → SQS**: CloudWatch 알람 ALARM 상태 변경 이벤트 캡처
 - **CloudFront**: S3 Origin (SPA) + API Gateway Origin (`/api/*` 프록시)
 ### AiopsSampleAppStack
@@ -359,10 +401,19 @@ aiops-demo/
    - **이름**: 표시 이름
    - **설명**: 아키텍처, 리소스, 의존성 등 요약 (에이전트가 초기 컨텍스트로 사용)
    - **Alarm Prefix**: CloudWatch 알람 이름 prefix (쉼표 구분, 예: `my-app-,myapp-`)
-   - **Slack Webhook**: Slack 알림 URL
+   - **Slack Webhook**: Slack 알림 URL (`https://hooks.slack.com/...` 주소만 허용, 알림 발송 직전에도 다시 확인. DynamoDB에 평문 저장되며 로그인 사용자는 조회 가능)
 3. 워크로드 상세 페이지에서 **문서 업로드** → S3 → **KB 동기화** 버튼 클릭 → RAG 검색 가능
 
 ## 알려진 제한사항
+
+- **인증 범위**: API Gateway가 토큰을 검증하고, 쓰기 API는 Lambda에서 `approvers` 그룹을 확인합니다. WebSocket은 연결 시점에만 토큰을 검증하므로 이미 열린 연결은 로그아웃 후에도 API Gateway 연결 제한(최대 2시간)까지 유지됩니다
+- **WebSocket 토큰 전달**: 브라우저 WebSocket은 헤더를 설정할 수 없어 ID 토큰을 `token` 쿼리 파라미터로 보냅니다. WebSocket access logging에 쿼리 문자열을 기록하지 마세요
+- **승인 권한 단위**: `approvers` 그룹은 모든 워크로드에 대해 승인할 수 있습니다(워크로드별 권한 분리 없음)
+- **조치 승인**: 같은 조치는 한 번만 실행됩니다. 이미 실행 중이거나 완료된 조치를 다시 승인하면 409를 반환하며, `FAILED` 상태만 재시도할 수 있습니다. 승인자와 승인 시각은 리포트의 해당 조치에 `approved_by`, `approved_at`으로 기록됩니다
+- **로그아웃**: 로컬 토큰을 지우고 refresh 토큰 폐기를 요청하며 채팅 WebSocket을 닫습니다. 이미 발급된 ID 토큰은 만료(1시간)까지 유효합니다
+- **채팅 메모리 공유**: AgentCore Memory는 사용자별로 분리되지 않습니다(고정 actor `user`, 장기 기억 전체 검색). 로그인 사용자 간 대화 기억이 섞일 수 있으므로 신뢰된 운영자만 사용자로 등록하세요
+- **CloudFront 경유 오류 코드**: SPA 라우팅을 위한 CloudFront 오류 응답 설정 때문에 `/api/*`의 403·404는 CloudFront를 거치면 `index.html`(200)로 바뀝니다. 401과 그 외 오류는 그대로 전달되며, 정확한 상태 코드가 필요하면 `ApiUrl`(execute-api)을 직접 호출하세요
+- **채팅 권한**: 로그인 사용자는 모두 채팅을 사용할 수 있으며, 채팅 에이전트는 조회 도구와 RCA 리포트 생성 도구를 호출할 수 있습니다(조치 실행 도구는 없음)
 
 - **RCA Graph 소요 시간**: Collector → Writer → Reviewer 순차 실행으로 3~5분 소요. 복잡한 장애는 feedback loop로 더 길어질 수 있음
 - **동시 요청 제한**: 같은 `runtimeSessionId`로 동시 요청 불가. RCA/Executor는 매번 새 UUID 사용, Chatbot은 세션 ID 유지

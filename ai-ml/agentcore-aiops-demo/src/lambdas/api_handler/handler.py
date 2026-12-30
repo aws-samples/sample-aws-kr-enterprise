@@ -4,6 +4,7 @@ import uuid
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
+from urllib.parse import urlparse
 
 import boto3
 
@@ -22,11 +23,67 @@ asg_client = boto3.client("autoscaling")
 KNOWLEDGE_BUCKET = os.environ.get("KNOWLEDGE_BUCKET", "")
 AGENT_RUNTIME_ARN = os.environ.get("AGENT_RUNTIME_ARN", "")
 
+# API Gateway authenticates every request with a Cognito ID token before this handler runs.
+# Routes that change state additionally require membership in this Cognito group.
+APPROVERS_GROUP = "approvers"
+SLACK_WEBHOOK_HOSTS = {"hooks.slack.com"}
+
+
+class BadRequest(Exception):
+    pass
+
+
+def _claims(event):
+    return ((event.get("requestContext") or {}).get("authorizer") or {}).get("claims") or {}
+
+
+def _groups(event):
+    """Parse cognito:groups. Depending on the integration it arrives as a list or as a string such as
+    "approvers", "[a, b]", "[a b]" or "a,b", so split on commas and whitespace."""
+    raw = _claims(event).get("cognito:groups", "")
+    if isinstance(raw, list):
+        return {str(g).strip() for g in raw if str(g).strip()}
+    raw = str(raw).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    return {g for g in raw.replace(",", " ").split() if g}
+
+
+def _is_write(path, method):
+    if method in ("PUT", "DELETE"):
+        return True
+    if method == "POST":
+        return path != "/api/chat"
+    return False
+
+
+def _validate_notification(notification):
+    if not isinstance(notification, dict):
+        raise BadRequest("notification must be an object")
+    url = notification.get("slack_webhook", "")
+    if url in ("", None):
+        return
+    if not isinstance(url, str):
+        raise BadRequest("slack_webhook must be a string")
+    url = url.strip()
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        raise BadRequest("slack_webhook must be an https://hooks.slack.com/ URL")
+    if parsed.scheme != "https" or parsed.hostname not in SLACK_WEBHOOK_HOSTS or port is not None or parsed.username or parsed.password:
+        raise BadRequest("slack_webhook must be an https://hooks.slack.com/ URL")
+    notification["slack_webhook"] = url  # store the validated (stripped) value
+
 
 def handler(event, context):
     method = event.get("httpMethod", "GET")
     path = event.get("path", "")
     params = event.get("pathParameters", {}) or {}
+
+    if _is_write(path, method) and APPROVERS_GROUP not in _groups(event):
+        logger.info("Forbidden: %s %s by sub=%s", method, path, _claims(event).get("sub", ""))
+        return _resp(403, {"error": f"'{APPROVERS_GROUP}' group membership is required"})
 
     try:
         # Workloads
@@ -66,6 +123,8 @@ def handler(event, context):
             return _chat(event)
 
         return _resp(404, {"error": "Not found"})
+    except BadRequest as e:
+        return _resp(400, {"error": str(e)})
     except Exception as e:
         logger.exception("API error")
         return _resp(500, {"error": str(e)})
@@ -86,6 +145,7 @@ def _get_workload(wid):
 def _create_workload(event):
     body = json.loads(event.get("body", "{}"))
     wid = body.get("workload_id", str(uuid.uuid4())[:8])
+    _validate_notification(body.get("notification", {}))
     item = {
         "workload_id": wid,
         "name": body.get("name", wid),
@@ -101,6 +161,8 @@ def _create_workload(event):
 
 def _update_workload(wid, event):
     body = json.loads(event.get("body", "{}"))
+    if "notification" in body:
+        _validate_notification(body["notification"])
     expr_parts, names, values = [], {}, {}
     for key in ["name", "description", "alarm_prefixes", "notification", "resources"]:
         if key in body:
@@ -197,6 +259,9 @@ def _get_report(rid):
     return _resp(200, _dec(item)) if item else _resp(404, {"error": "Not found"})
 
 
+APPROVABLE_STATUSES = ("PENDING_APPROVAL", "FAILED")  # FAILED = retry from the UI
+
+
 def _approve_action(rid, event):
     body = json.loads(event.get("body", "{}"))
     action_id = body.get("action_id", "")
@@ -204,18 +269,33 @@ def _approve_action(rid, event):
     if not item:
         return _resp(404, {"error": "Not found"})
     rd = item.get("report_data", {})
-    action = None
-    for a in rd.get("recommended_actions", []):
+    idx, action = None, None
+    for i, a in enumerate(rd.get("recommended_actions", [])):
         if a.get("action_id") == action_id:
-            a["status"] = "EXECUTING"
-            action = a
+            idx, action = i, a
             break
-    if not action:
+    if action is None:
         return _resp(404, {"error": "Action not found"})
 
-    # Save EXECUTING status
-    reports_table.update_item(Key={"report_id": rid}, UpdateExpression="SET report_data = :rd",
-                              ExpressionAttributeValues={":rd": rd})
+    # Single-winner transition to EXECUTING: a double click, a retry, or a second approver
+    # cannot start the executor twice for the same action.
+    path = f"report_data.recommended_actions[{int(idx)}]"
+    claims = _claims(event)
+    try:
+        reports_table.update_item(
+            Key={"report_id": rid},
+            UpdateExpression=f"SET {path}.#st = :exec, {path}.approved_by = :by, {path}.approved_at = :at",
+            ConditionExpression=(f"{path}.action_id = :aid AND "
+                                 f"(attribute_not_exists({path}.#st) OR {path}.#st IN (:p, :f))"),
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={":exec": "EXECUTING", ":aid": action_id,
+                                       ":p": APPROVABLE_STATUSES[0], ":f": APPROVABLE_STATUSES[1],
+                                       ":by": claims.get("email") or claims.get("sub", ""),
+                                       ":at": datetime.now(timezone.utc).isoformat()},
+        )
+    except ddb.meta.client.exceptions.ConditionalCheckFailedException:
+        return _resp(409, {"error": "This action is already executing or finished"})
+    action["status"] = "EXECUTING"
 
     # Call Executor Agent (async — returns immediately)
     if AGENT_RUNTIME_ARN:
@@ -240,13 +320,12 @@ def _approve_action(rid, event):
                 response_body.read()  # consume response
         except Exception as e:
             logger.exception("Executor call failed")
-            # Mark as failed immediately
-            for a in rd.get("recommended_actions", []):
-                if a.get("action_id") == action_id:
-                    a["status"] = "FAILED"
-                    a["execution_result"] = f"실행 시작 실패: {e}"
-            reports_table.update_item(Key={"report_id": rid}, UpdateExpression="SET report_data = :rd",
-                                      ExpressionAttributeValues={":rd": rd})
+            # Mark as failed immediately (only this action's fields)
+            reports_table.update_item(
+                Key={"report_id": rid},
+                UpdateExpression=f"SET {path}.#st = :failed, {path}.execution_result = :er",
+                ExpressionAttributeNames={"#st": "status"},
+                ExpressionAttributeValues={":failed": "FAILED", ":er": f"실행 시작 실패: {e}"})
 
     return _resp(200, {"status": "EXECUTING", "action_id": action_id})
 
@@ -337,6 +416,6 @@ def _resp(code, body):
     return {
         "statusCode": code,
         "headers": {"Content-Type": "application/json", "Access-Control-Allow-Origin": "*",
-                     "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type"},
+                     "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,Authorization"},
         "body": json.dumps(body, default=str),
     }

@@ -1,11 +1,14 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Routes, Route, Link, useLocation } from "react-router-dom";
-import { ThemeProvider, createTheme, CssBaseline, AppBar, Toolbar, Typography, Box, Container, Tab, Tabs, Avatar, Alert, Button } from "@mui/material";
+import { ThemeProvider, createTheme, CssBaseline, AppBar, Toolbar, Typography, Box, Container, Tab, Tabs, Avatar, Alert, Button, CircularProgress } from "@mui/material";
 import Dashboard from "./pages/Dashboard";
 import Workloads from "./pages/Workloads";
 import WorkloadDetail from "./pages/WorkloadDetail";
 import ReportDetail from "./pages/ReportDetail";
 import Chat from "./pages/Chat";
+import Login from "./pages/Login";
+import { loadConfig } from "./config";
+import { getUserInfo, onAuthChange, signOut } from "./auth";
 
 const theme = createTheme({
   palette: { primary: { main: "#1565c0" }, secondary: { main: "#7c4dff" } },
@@ -34,6 +37,25 @@ class ErrorBoundary extends React.Component {
 export default function App() {
   const loc = useLocation();
   const tabIdx = NAV.findIndex(n => n.to === loc.pathname);
+  // undefined = loading, null = signed out
+  const [user, setUser] = useState(undefined);
+  const [configError, setConfigError] = useState("");
+
+  useEffect(() => {
+    let off = () => {};
+    loadConfig()
+      .then(() => {
+        const refresh = () => getUserInfo().then(setUser);
+        off = onAuthChange(refresh);
+        refresh();
+      })
+      .catch(e => setConfigError(e.message));
+    return () => off();
+  }, []);
+
+  if (configError) return <Box sx={{ p: 4 }}><Alert severity="error">{configError}</Alert></Box>;
+  if (user === undefined) return <Box sx={{ display: "flex", justifyContent: "center", mt: 10 }}><CircularProgress /></Box>;
+  if (user === null) return <ThemeProvider theme={theme}><CssBaseline /><Login /></ThemeProvider>;
 
   return (
     <ThemeProvider theme={theme}>
@@ -48,6 +70,8 @@ export default function App() {
               <Tab key={n.to} label={n.label} component={Link} to={n.to} data-testid={`nav-${n.label.toLowerCase()}`} />
             ))}
           </Tabs>
+          <Typography variant="body2" sx={{ ml: 2, opacity: 0.85 }} data-testid="user-email">{user.email}</Typography>
+          <Button color="inherit" size="small" sx={{ ml: 1 }} onClick={signOut} data-testid="logout">로그아웃</Button>
         </Toolbar>
       </AppBar>
       <Container maxWidth="lg" sx={{ py: 3 }}>
