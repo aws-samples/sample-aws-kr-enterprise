@@ -11,8 +11,9 @@
 strands-agents>=1.0.0,<2.0.0
 strands-agents-tools>=0.8.0,<0.9.0
 # mcp 2.x removed streamablehttp_client (mcp_connector.py) and moved to httpx2.
-# Without this pin every Gateway connection is skipped and agents have no tools.
-mcp>=1.23.0,<2.0.0
+# Without the ceiling every Gateway connection is skipped and agents have no
+# tools. The floor is the first 1.x release without known advisories.
+mcp>=1.30.0,<2.0.0
 boto3>=1.35.0,<2.0.0
 python-ulid>=2.0.0,<3.0.0
 fastapi>=0.110.0,<0.116.0

@@ -153,7 +153,14 @@ class AgentCoreClient:
         return "TIMEOUT"
 
     def delete_runtime(self, runtime_arn: str):
-        self.control_client.delete_agent_runtime(agentRuntimeId=runtime_arn)
+        self.control_client.delete_agent_runtime(
+            agentRuntimeId=self._runtime_id(runtime_arn)
+        )
+
+    @staticmethod
+    def _runtime_id(runtime_arn: str) -> str:
+        """The control API takes the runtime ID; passing the ARN is denied by IAM."""
+        return runtime_arn.rsplit("/", 1)[-1]
 
     def get_runtime_status(self, runtime_arn: str) -> str:
         response = self.control_client.get_agent_runtime(agentRuntimeId=runtime_arn)
