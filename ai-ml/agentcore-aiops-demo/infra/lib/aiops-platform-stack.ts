@@ -15,6 +15,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as opensearch from "aws-cdk-lib/aws-opensearchserverless";
 import * as bedrock from "aws-cdk-lib/aws-bedrock";
 import * as agentcore from "aws-cdk-lib/aws-bedrockagentcore";
+import * as cognito from "aws-cdk-lib/aws-cognito";
 import { Construct } from "constructs";
 
 const SONNET_MODEL_ID = "global.anthropic.claude-sonnet-4-6";
@@ -167,7 +168,10 @@ export class AiopsPlatformStack extends cdk.Stack {
             "route53:Get*", "route53:List*",
             "s3:GetObject", "s3:ListBucket",
             "dynamodb:GetItem", "dynamodb:Scan", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem",
-            "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+            "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+            // Generic read of resource configuration (get_resource_configuration tool). Cloud Control also
+            // requires the service's own read permission for each resource type.
+            "cloudcontrol:GetResource", "cloudcontrol:ListResources"],
           resources: ["*"],
         }),
         // Write: remediation (specific APIs only, no destructive actions)
@@ -179,6 +183,7 @@ export class AiopsPlatformStack extends cdk.Stack {
             "autoscaling:SetDesiredCapacity", "autoscaling:SuspendProcesses", "autoscaling:ResumeProcesses",
             "rds:RebootDBInstance", "rds:FailoverDBCluster",
             "elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets",
+            "elasticloadbalancing:ModifyTargetGroup",
             "ecs:UpdateService", "ecs:StopTask",
             "lambda:UpdateFunctionConfiguration",
             "route53:ChangeResourceRecordSets",
@@ -356,10 +361,45 @@ def _send(event, status, pid, reason="OK"):
       resources: ["*"],
     }));
 
+    // ========== Cognito (authentication for REST + WebSocket APIs) ==========
+    // Self sign-up is disabled: an administrator creates each user (see README).
+    const userPool = new cognito.UserPool(this, "UserPool", {
+      userPoolName: "aiops-demo-users",
+      selfSignUpEnabled: false,
+      signInAliases: { email: true },
+      autoVerify: { email: true },
+      passwordPolicy: { minLength: 12, requireLowercase: true, requireUppercase: true, requireDigits: true, requireSymbols: false },
+      accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const userPoolClient = userPool.addClient("WebClient", {
+      userPoolClientName: "aiops-demo-web",
+      generateSecret: false,
+      authFlows: { userSrp: true },
+      preventUserExistenceErrors: true,
+      idTokenValidity: cdk.Duration.hours(1),
+      accessTokenValidity: cdk.Duration.hours(1),
+      refreshTokenValidity: cdk.Duration.days(1),
+    });
+    // Members of this group may change state (approve actions, edit workloads, upload KB documents, delete).
+    // Other signed-in users have read-only access plus chat.
+    new cognito.CfnUserPoolGroup(this, "ApproversGroup", {
+      userPoolId: userPool.userPoolId,
+      groupName: "approvers",
+      description: "Can approve remediation actions and modify workloads, documents, and reports",
+    });
+
     // ========== API Gateway ==========
+    const restAuthorizer = new apigateway.CognitoUserPoolsAuthorizer(this, "ApiAuthorizer", {
+      cognitoUserPools: [userPool],
+      authorizerName: "aiops-demo-cognito",
+    });
     const api = new apigateway.RestApi(this, "Api", {
       restApiName: "aiops-demo-api",
-      defaultCorsPreflightOptions: { allowOrigins: apigateway.Cors.ALL_ORIGINS, allowMethods: apigateway.Cors.ALL_METHODS, allowHeaders: ["Content-Type"] },
+      // Every method requires a valid Cognito ID token (CORS preflight OPTIONS methods stay open).
+      defaultMethodOptions: { authorizer: restAuthorizer, authorizationType: apigateway.AuthorizationType.COGNITO },
+      deployOptions: { throttlingRateLimit: 10, throttlingBurstLimit: 20 },
+      defaultCorsPreflightOptions: { allowOrigins: apigateway.Cors.ALL_ORIGINS, allowMethods: apigateway.Cors.ALL_METHODS, allowHeaders: ["Content-Type", "Authorization"] },
     });
     const integ = new apigateway.LambdaIntegration(apiHandler);
     const apiRes = api.root.addResource("api");
@@ -400,11 +440,34 @@ def _send(event, status, pid, reason="OK"):
       integrationUri: `arn:aws:apigateway:${this.region}:lambda:path/2015-03-31/functions/${wsHandler.functionArn}/invocations`,
     });
 
+    // WebSocket APIs support only Lambda (REQUEST) authorizers. Browsers cannot set headers on a
+    // WebSocket handshake, so the client sends its Cognito ID token in the `token` query parameter.
+    // The authorizer runs on $connect; later messages reuse the authorized connection.
+    const wsAuthorizerFn = new lambda.Function(this, "WsAuthorizer", {
+      functionName: "aiops-demo-ws-authorizer",
+      runtime: lambda.Runtime.NODEJS_22_X, handler: "index.handler",
+      code: lambda.Code.fromAsset(path.join(__dirname, "../../src/lambdas/ws_authorizer")),
+      timeout: cdk.Duration.seconds(10), memorySize: 128,
+      environment: { USER_POOL_ID: userPool.userPoolId, USER_POOL_CLIENT_ID: userPoolClient.userPoolClientId },
+    });
+    const wsAuthorizer = new cdk.aws_apigatewayv2.CfnAuthorizer(this, "WsConnectAuthorizer", {
+      apiId: wsApi.ref,
+      name: "aiops-demo-ws-cognito",
+      authorizerType: "REQUEST",
+      authorizerUri: `arn:aws:apigateway:${this.region}:lambda:path/2015-03-31/functions/${wsAuthorizerFn.functionArn}/invocations`,
+      identitySource: ["route.request.querystring.token"],
+    });
+    wsAuthorizerFn.addPermission("WsAuthorizerInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      sourceArn: `arn:aws:execute-api:${this.region}:${this.account}:${wsApi.ref}/authorizers/${wsAuthorizer.ref}`,
+    });
+
     for (const route of ["$connect", "$disconnect", "sendMessage"]) {
       new cdk.aws_apigatewayv2.CfnRoute(this, `WsRoute${route.replace("$", "")}`, {
         apiId: wsApi.ref,
         routeKey: route,
         target: `integrations/${wsIntegration.ref}`,
+        ...(route === "$connect" ? { authorizationType: "CUSTOM", authorizerId: wsAuthorizer.ref } : {}),
       });
     }
 
@@ -412,6 +475,7 @@ def _send(event, status, pid, reason="OK"):
       apiId: wsApi.ref,
       stageName: "prod",
       autoDeploy: true,
+      defaultRouteSettings: { throttlingRateLimit: 10, throttlingBurstLimit: 20 },
     });
 
     // Grant API Gateway permission to invoke Lambda
@@ -460,6 +524,8 @@ def _send(event, status, pid, reason="OK"):
     new cdk.CfnOutput(this, "WsUrl", { value: `wss://${wsApi.ref}.execute-api.${this.region}.amazonaws.com/prod` });
     new cdk.CfnOutput(this, "ApiUrl", { value: api.url });
     new cdk.CfnOutput(this, "WebUrl", { value: `https://${dist.distributionDomainName}` });
+    new cdk.CfnOutput(this, "UserPoolId", { value: userPool.userPoolId });
+    new cdk.CfnOutput(this, "UserPoolClientId", { value: userPoolClient.userPoolClientId });
 
     // ========== Deploy Web UI to S3 + CloudFront Invalidation ==========
     new s3deploy.BucketDeployment(this, "DeployWebUI", {
@@ -480,6 +546,13 @@ def _send(event, status, pid, reason="OK"):
             },
           },
         },
+      }),
+      // Runtime config: Cognito IDs are only known at deploy time, so the SPA loads them from /config.json.
+      s3deploy.Source.jsonData("config.json", {
+        region: this.region,
+        userPoolId: userPool.userPoolId,
+        userPoolClientId: userPoolClient.userPoolClientId,
+        wsUrl,
       })],
       destinationBucket: webBucket,
       distribution: dist,

@@ -4,8 +4,9 @@ import remarkGfm from "remark-gfm";
 import { Box, Paper, TextField, IconButton, Typography, Avatar, CircularProgress } from "@mui/material";
 import SendIcon from "@mui/icons-material/Send";
 import SmartToyIcon from "@mui/icons-material/SmartToy";
-
-const WS_URL = process.env.REACT_APP_WS_URL || "";
+import { api } from "../api";
+import { getConfig } from "../config";
+import { getIdToken } from "../auth";
 
 export default function Chat() {
   const [messages, setMessages] = useState([]);
@@ -17,13 +18,17 @@ export default function Chat() {
   const bottomRef = useRef(null);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, status]);
+  // Close the socket when leaving the page or signing out (the App unmounts Chat on sign-out).
+  useEffect(() => () => { wsRef.current?.close(); wsRef.current = null; }, []);
 
   const connect = useCallback(() => {
     return new Promise((resolve, reject) => {
-      fetch("/api/status").then(r => r.json()).then(d => {
-        const wsUrl = d.ws_url || WS_URL;
+      // The $connect authorizer validates the Cognito ID token; browsers cannot send headers on WebSocket.
+      getIdToken().then(token => {
+        const wsUrl = getConfig().wsUrl;
         if (!wsUrl) { reject(new Error("WebSocket URL not configured")); return; }
-        const ws = new WebSocket(wsUrl);
+        if (!token) { reject(new Error("로그인이 필요합니다.")); return; }
+        const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(token)}`);
         ws.onopen = () => { wsRef.current = ws; resolve(ws); };
         ws.onerror = (e) => reject(e);
         ws.onmessage = (e) => {
@@ -49,8 +54,7 @@ export default function Chat() {
     } catch (e) {
       setStatus("WebSocket 연결 실패, REST API 사용...");
       try {
-        const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: userMsg, session_id: sessionId }) });
-        const data = await res.json();
+        const data = await api.chat(userMsg, sessionId);
         setMessages(prev => [...prev, { role: "assistant", text: data.response || data.error || "응답 없음" }]);
       } catch (e2) { setMessages(prev => [...prev, { role: "assistant", text: e2.message || "요청 시간이 초과되었습니다." }]); }
       setStatus(""); setLoading(false);

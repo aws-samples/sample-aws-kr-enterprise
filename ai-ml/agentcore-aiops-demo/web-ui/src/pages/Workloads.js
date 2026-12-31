@@ -16,15 +16,20 @@ export default function Workloads() {
   useEffect(() => { load(); }, []);
 
   const submit = async () => {
-    await api.createWorkload({
-      workload_id: form.workload_id, name: form.name, description: form.description,
-      alarm_prefixes: form.alarm_prefixes.split(",").map(s => s.trim()).filter(Boolean),
-      notification: { slack_webhook: form.slack_webhook },
-    });
-    setOpen(false); setForm(EMPTY); load();
+    try {
+      await api.createWorkload({
+        workload_id: form.workload_id, name: form.name, description: form.description,
+        alarm_prefixes: form.alarm_prefixes.split(",").map(s => s.trim()).filter(Boolean),
+        notification: { slack_webhook: form.slack_webhook },
+      });
+      setOpen(false); setForm(EMPTY); load();
+    } catch (e) { alert(e.message); }
   };
 
-  const del = async (id) => { if (window.confirm(`Delete ${id}?`)) { await api.deleteWorkload(id); load(); } };
+  const del = async (id) => {
+    if (!window.confirm(`Delete ${id}?`)) return;
+    try { await api.deleteWorkload(id); load(); } catch (e) { alert(e.message); }
+  };
   const f = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
   return (
