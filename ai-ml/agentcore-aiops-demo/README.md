@@ -117,7 +117,7 @@ EventBridge ──► SQS Queue ──► Orchestrator Lambda (concurrency 5)
 ### 사전 요구사항
 
 - AWS CLI v2 설정 완료 (`aws configure`)
-- Node.js 18+
+- Node.js 22+ (`infra`에 고정된 AWS CDK CLI 2.1153.0이 Node.js 22 이상을 요구)
 - Python 3.12+
 - AWS CDK CLI는 따로 설치하지 않아도 됩니다(`infra`의 `npx aws-cdk`가 잠금 파일에 고정된 버전을 사용)
 - Bedrock Claude Sonnet 4.6 모델 액세스 활성화
