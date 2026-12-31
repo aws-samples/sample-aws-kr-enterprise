@@ -119,7 +119,7 @@ EventBridge ──► SQS Queue ──► Orchestrator Lambda (concurrency 5)
 - AWS CLI v2 설정 완료 (`aws configure`)
 - Node.js 18+
 - Python 3.12+
-- AWS CDK CLI (`npm install -g aws-cdk`)
+- AWS CDK CLI는 따로 설치하지 않아도 됩니다(`infra`의 `npx aws-cdk`가 잠금 파일에 고정된 버전을 사용)
 - Bedrock Claude Sonnet 4.6 모델 액세스 활성화
 
 ### 배포
@@ -128,12 +128,12 @@ EventBridge ──► SQS Queue ──► Orchestrator Lambda (concurrency 5)
 
 ```bash
 cd infra
-npm install
+npm ci
 AWS_DEFAULT_REGION=ap-northeast-2 npx aws-cdk bootstrap
 AWS_DEFAULT_REGION=ap-northeast-2 npx aws-cdk deploy AiopsPlatformStack --require-approval never
 ```
 
-CDK가 자동으로 Web UI 빌드(`npm run build`) → S3 배포 → CloudFront invalidation까지 수행합니다.
+CDK가 자동으로 Web UI 빌드(`npm ci`, `npm run build`) → S3 배포 → CloudFront invalidation까지 수행합니다.
 
 배포 완료 후 출력:
 

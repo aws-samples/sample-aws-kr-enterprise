@@ -532,11 +532,11 @@ def _send(event, status, pid, reason="OK"):
       sources: [s3deploy.Source.asset(path.join(__dirname, "../../web-ui"), {
         bundling: {
           image: cdk.DockerImage.fromRegistry("node:18-alpine"),
-          command: ["sh", "-c", "npm install && npm run build && cp -r build/* /asset-output/"],
+          command: ["sh", "-c", "npm ci && npm run build && cp -r build/* /asset-output/"],
           local: {
             tryBundle(outputDir: string) {
               require("child_process").execSync(
-                "npm install && npm run build",
+                "npm ci && npm run build",
                 { cwd: path.join(__dirname, "../../web-ui"), stdio: "inherit" }
               );
               require("child_process").execSync(
