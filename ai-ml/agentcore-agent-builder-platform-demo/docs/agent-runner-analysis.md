@@ -65,7 +65,7 @@
 - 지원 타입(`HANDLER_MAP` + 분기):
   - `dynamodb_query` / `dynamodb_get` / `dynamodb_put`
   - `agent_invoke` (동적 대상) / `scoped_agent_invoke` (고정 대상, delegation용)
-  - `python_function` (모듈 동적 import)
+  - `python_function` (코드에 등록된 함수만 허용. 설정값으로 모듈을 import하지 않음)
 - **개별 도구 실패는 격리**: 예외 발생 시 해당 도구만 skip하고 `tool_errors`에 기록 (에이전트 전체는 계속 기동)
 
 ### 4.4 MCP Gateway 연결 (L132–143)

@@ -19,14 +19,14 @@ The AgentCore Agent Builder Platform consists of 4 major layers:
 ┌──────────────────────────────────▼──────────────────────────────────────────┐
 │  CloudFront Distribution                                                     │
 │  - HTTPS termination                                                         │
-│  - X-CloudFront-Secret header injection                                      │
+│  - AWS WAF source IP allowlist                                               │
 │  - Route: /* → Frontend, /api/* → Platform API                              │
 └──────────────────────────────────┬──────────────────────────────────────────┘
                                    │
 ┌──────────────────────────────────▼──────────────────────────────────────────┐
-│  ALB + Cognito Authentication                                                │
-│  - HTTPS listener with Cognito auth action                                   │
-│  - HTTP listener for CloudFront (secret header validation)                   │
+│  Internal ALB (CloudFront VPC Origin only)                                   │
+│  - Cognito JWT is verified by the Platform API, not by the ALB               │
+│  - HTTP listener for CloudFront                                              │
 │  - Path-based routing: /api/* → API TG, /* → Frontend TG                   │
 └─────────────────┬───────────────────────────────────┬───────────────────────┘
                   │                                   │
@@ -99,19 +99,20 @@ The AgentCore Agent Builder Platform consists of 4 major layers:
 ## Security
 
 ### Network Security
-- ALB only accepts traffic from CloudFront (managed prefix list)
+- AWS WAF on both CloudFront distributions blocks every source IP not in `allowed_source_ips`
+- ALB is internal and only accepts traffic from the CloudFront VPC Origin security group
 - ECS tasks run in private subnets with NAT Gateway
 - VPC Endpoints for DynamoDB, S3, Bedrock (no internet traversal)
-- X-CloudFront-Secret header prevents direct ALB access
+- MCP Gateways require SigV4 (`AWS_IAM`) callers; they are not behind CloudFront or WAF
 
 ### Authentication
-- Cognito User Pool with email-based authentication
-- ALB HTTPS listener enforces Cognito auth
-- OAuth2 Authorization Code flow with PKCE
+- Cognito User Pool with email login; self sign-up is disabled and administrators create users
+- The Platform API verifies the Cognito JWT on every request except login, token refresh and health
+- Creating, changing, deleting and deploying agents requires the `platform-admins` group
 
 ### IAM
 - Least-privilege IAM roles per component
-- AgentCore runtime role scoped to required services
+- Two AgentCore runtime roles: only the report agent can read the report signing key and write reports
 - Platform API task role with DynamoDB, Bedrock, and PassRole permissions
 
 ## Terraform Module Boundaries

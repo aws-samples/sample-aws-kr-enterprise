@@ -27,9 +27,6 @@ CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "")
 EXCLUDED_PATHS = [
     "/health",
     "/api/auth/login",
-    "/api/auth/signup",
-    "/api/auth/verify",
-    "/api/auth/resend-code",
     "/api/auth/refresh",
     "/api/events/",  # EventBridge API destination — gated by x-api-source, not JWT
     "/docs",

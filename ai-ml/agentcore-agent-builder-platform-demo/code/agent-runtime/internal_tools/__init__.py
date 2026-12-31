@@ -17,6 +17,23 @@ HANDLER_MAP = {
 }
 
 
+def _load_publish_report():
+    # Lazy: report_tools ships only in the report image, not the base image.
+    from report_tools.s3_uploader import publish_report
+
+    return publish_report
+
+
+# The only functions a `python_function` tool may resolve to, keyed by
+# (module, name). Agent configs are user input: never import a module or look up
+# an attribute named by the config, or any config author can run arbitrary code
+# with the runtime role. To add a function, register it here AND in
+# ALLOWED_PYTHON_FUNCTIONS (code/control-plane/api/models/agent.py).
+PYTHON_FUNCTIONS = {
+    ("report_tools.s3_uploader", "publish_report"): _load_publish_report,
+}
+
+
 def create_internal_tool(tool_config: dict, dynamodb_resource: Any):
     tool_type = tool_config.get("type")
     handler_factory = HANDLER_MAP.get(tool_type)
@@ -46,9 +63,8 @@ def _wrap_as_strands_tool(fn, tool_config: dict):
 
 
 def _create_python_function_tool(tool_config: dict):
-    import importlib
-
-    module_name = tool_config.get("module", tool_config["name"])
-    mod = importlib.import_module(module_name)
-    fn = getattr(mod, tool_config["name"])
-    return _wrap_as_strands_tool(fn, tool_config)
+    key = (tool_config.get("module"), tool_config.get("name"))
+    loader = PYTHON_FUNCTIONS.get(key)
+    if loader is None:
+        raise ValueError(f"python_function not allowed: {key[0]}.{key[1]}")
+    return _wrap_as_strands_tool(loader(), tool_config)

@@ -23,12 +23,15 @@
 
 ## Environment Variables
 
-`AWS_REGION` and `ACCOUNT_ID` are required; `DOMAIN_NAME` and `PROJECT_PREFIX` are optional (matches the README quick start).
+`AWS_REGION`, `ACCOUNT_ID` and `TF_VAR_allowed_source_ips` are required; `DOMAIN_NAME` and `PROJECT_PREFIX` are optional (matches the README quick start).
 
 ```bash
 # Required
 export AWS_REGION=us-west-2
 export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+# Public IPv4 CIDRs allowed to reach CloudFront. The deploy fails until this is set
+# (or the placeholder in iac/envs/dev/variables.tf is replaced).
+export TF_VAR_allowed_source_ips="[\"$(curl -s https://checkip.amazonaws.com)/32\"]"
 
 # Optional
 export DOMAIN_NAME=            # empty = CloudFront default domain
@@ -115,15 +118,32 @@ python3 scripts/register-gateway-targets.py
 
 ## Post-Deployment
 
-### Create Initial User
+### Create Users
+
+Self sign-up is disabled; an administrator creates every user. The login API does not handle the
+temporary-password challenge, so set a permanent password.
 
 ```bash
-aws cognito-idp admin-create-user \
-  --user-pool-id $(cd iac/envs/dev && terraform output -raw cognito_user_pool_id) \
-  --username user@example.com \
-  --user-attributes Name=email,Value=user@example.com \
-  --temporary-password "TempPass123!"
+POOL_ID=$(cd iac/envs/dev && terraform output -raw cognito_user_pool_id)
+USER_EMAIL=user@example.com
+read -rs USER_PASSWORD   # 8+ characters with upper case, lower case and a number
+
+aws cognito-idp admin-create-user --user-pool-id "$POOL_ID" --username "$USER_EMAIL" \
+  --user-attributes Name=email,Value="$USER_EMAIL" Name=email_verified,Value=true \
+  --message-action SUPPRESS
+aws cognito-idp admin-set-user-password --user-pool-id "$POOL_ID" --username "$USER_EMAIL" \
+  --password "$USER_PASSWORD" --permanent
 ```
+
+Users can view agents and chat with them. Only members of the `platform-admins` group can create,
+change, delete, deploy or undeploy agents:
+
+```bash
+aws cognito-idp admin-add-user-to-group --user-pool-id "$POOL_ID" --username "$USER_EMAIL" \
+  --group-name platform-admins
+```
+
+Group membership takes effect at the next login.
 
 ### Verify Deployment
 
@@ -136,7 +156,7 @@ aws cognito-idp admin-create-user \
 
 | Issue | Check |
 |-------|-------|
-| 403 on platform URL | CloudFront VPC Origin → ALB reachability (security groups, target health) |
+| 403 on platform URL | Your public IP is not in `allowed_source_ips` (update it and re-run `terraform apply`); otherwise CloudFront VPC Origin → ALB reachability (security groups, target health) |
 | Cognito redirect loop | Callback URLs in Cognito client configuration |
 | ECS tasks failing | CloudWatch Logs: `/ecs/${PROJECT_PREFIX}/platform-api` |
 | Agent invocation timeout | Bedrock AgentCore service limits, VPC endpoint connectivity |

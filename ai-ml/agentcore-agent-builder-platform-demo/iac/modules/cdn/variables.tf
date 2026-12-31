@@ -63,6 +63,17 @@ variable "aws_region" {
   description = "AWS region for log bucket naming"
 }
 
+variable "allowed_source_ips" {
+  type        = list(string)
+  description = "IPv4 CIDRs allowed to reach the CloudFront distributions"
+}
+
+variable "eventbridge_secret" {
+  type        = string
+  description = "x-api-source value EventBridge presents on POST /api/events/alarm"
+  sensitive   = true
+}
+
 variable "tags" {
   type        = map(string)
   description = "Common tags"

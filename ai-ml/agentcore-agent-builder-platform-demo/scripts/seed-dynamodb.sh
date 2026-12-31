@@ -152,7 +152,7 @@ aws dynamodb put-item --table-name "$TABLE" --region "$REGION" --item "$(cat <<I
   "model": {"S": "global.anthropic.claude-sonnet-4-6"},
   "systemPrompt": {"S": "${RCA_PROMPT}"},
   "gateways": {"L": [
-    {"M": {"gatewayId": {"S": "$MONITORING_GW"}, "toolFilter": {"L": [{"S": "get_metric_data"}, {"S": "get_active_alarms"}, {"S": "analyze_log_group"}, {"S": "execute_log_insights_query"}]}}}
+    {"M": {"gatewayId": {"S": "$MONITORING_GW"}, "toolFilter": {"L": [{"S": "get_metric_data"}, {"S": "analyze_metric"}, {"S": "get_active_alarms"}, {"S": "analyze_log_group"}, {"S": "execute_log_insights_query"}, {"S": "get_logs_insight_query_results"}]}}}
   ]},
   "delegations": {"L": [
     {"M": {"purpose": {"S": "Query incident history"}, "timeout": {"N": "60"}, "targetAgent": {"S": "incident-agent-001"}, "scope": {"L": [{"S": "list_incidents"}, {"S": "get_similar_incidents"}]}}},

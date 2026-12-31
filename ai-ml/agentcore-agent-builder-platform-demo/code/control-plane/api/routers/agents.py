@@ -8,9 +8,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from ulid import ULID
 
 from models.agent import AgentCreateRequest, AgentUpdateRequest
+from services.authz import require_admin
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 logger = logging.getLogger(__name__)
+ADMIN_ONLY = [Depends(require_admin)]
 
 
 def get_db(request: Request):
@@ -25,7 +27,7 @@ def get_agentcore(request: Request):
     return request.app.state.agentcore_client
 
 
-@router.post("")
+@router.post("", dependencies=ADMIN_ONLY)
 async def create_agent(req: AgentCreateRequest, db=Depends(get_db)):
     import re
 
@@ -33,7 +35,7 @@ async def create_agent(req: AgentCreateRequest, db=Depends(get_db)):
         r"[^a-z0-9-]", "", req.name.lower().replace(" ", "-").replace("&", "and")
     )
     agent_id = f"{safe_name}-{str(ULID())[:8]}"
-    config = req.model_dump()
+    config = req.model_dump(exclude_none=True)
     config["agentId"] = agent_id
     config["version"] = 1
     if not config.get("harness") or not config["harness"].get("preHooks"):
@@ -77,14 +79,14 @@ async def get_agent(agent_id: str, db=Depends(get_db)):
     return {"config": config, "runtime": runtime}
 
 
-@router.put("/{agent_id}")
+@router.put("/{agent_id}", dependencies=ADMIN_ONLY)
 async def update_agent(agent_id: str, req: AgentUpdateRequest, db=Depends(get_db)):
     updates = req.model_dump(exclude_none=True)
     updated = db.update_agent_config(agent_id, updates)
     return updated
 
 
-@router.delete("/{agent_id}")
+@router.delete("/{agent_id}", dependencies=ADMIN_ONLY)
 async def delete_agent(agent_id: str, db=Depends(get_db), ac=Depends(get_agentcore)):
     # Tear down the live AgentCore runtime FIRST, while the runtimeArn is still
     # recorded. Otherwise db.delete_agent discards the RUNTIME item (the only
@@ -103,7 +105,7 @@ async def delete_agent(agent_id: str, db=Depends(get_db), ac=Depends(get_agentco
     return {"agentId": agent_id, "status": "deleted"}
 
 
-@router.post("/{agent_id}/deploy")
+@router.post("/{agent_id}/deploy", dependencies=ADMIN_ONLY)
 async def deploy_agent(
     agent_id: str,
     db=Depends(get_db),
@@ -243,7 +245,7 @@ async def deploy_agent(
     return {"agentId": agent_id, "status": "READY", "runtimeArn": resolved_arn}
 
 
-@router.post("/{agent_id}/undeploy")
+@router.post("/{agent_id}/undeploy", dependencies=ADMIN_ONLY)
 async def undeploy_agent(agent_id: str, db=Depends(get_db), ac=Depends(get_agentcore)):
     runtime = db.get_runtime_status(agent_id)
     if runtime and runtime.get("runtimeArn"):

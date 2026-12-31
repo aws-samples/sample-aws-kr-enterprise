@@ -1,7 +1,8 @@
 terraform {
   required_providers {
     aws = {
-      source = "hashicorp/aws"
+      source                = "hashicorp/aws"
+      configuration_aliases = [aws.us_east_1]
     }
     tls = {
       source = "hashicorp/tls"
@@ -106,10 +107,12 @@ resource "aws_security_group_rule" "alb_ingress_vpc_origin" {
 
 resource "aws_cloudfront_distribution" "main" {
   # checkov:skip=CKV_AWS_305:Origin is a dynamic Next.js app behind an internal ALB, not static S3. Setting default_root_object=index.html makes CloudFront rewrite "/" to a nonexistent /index.html and breaks the home route (Next.js serves "/" via app/page.tsx). Submitted for waiver.
-  enabled         = true
-  comment         = "${var.prefix} platform"
-  aliases         = var.domain_name != "" ? ["aiops-v2.${var.domain_name}"] : []
-  is_ipv6_enabled = true
+  enabled = true
+  comment = "${var.prefix} platform"
+  aliases = var.domain_name != "" ? ["aiops-v2.${var.domain_name}"] : []
+  # IPv4 only: the source allowlist (waf.tf) holds IPv4 CIDRs.
+  is_ipv6_enabled = false
+  web_acl_id      = aws_wafv2_web_acl.cloudfront.arn
 
   origin {
     domain_name = var.alb_dns
@@ -237,7 +240,8 @@ resource "aws_cloudfront_distribution" "reports" {
   #checkov:skip=CKV_AWS_174:Uses cloudfront_default_certificate; minimum TLS version is fixed by CloudFront and cannot be set. Custom-domain path (main dist) enforces TLSv1.2_2021.
   enabled             = true
   comment             = "${var.prefix} reports"
-  is_ipv6_enabled     = true
+  is_ipv6_enabled     = false
+  web_acl_id          = aws_wafv2_web_acl.cloudfront.arn
   default_root_object = "index.html"
 
   origin {

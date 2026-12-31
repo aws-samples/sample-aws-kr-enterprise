@@ -8,6 +8,12 @@ resource "aws_cognito_user_pool" "main" {
   username_attributes      = ["email"]
   auto_verified_attributes = ["email"]
 
+  # No self sign-up. Without this block Cognito lets anyone register through its
+  # public SignUp API, whether or not the application exposes a sign-up route.
+  admin_create_user_config {
+    allow_admin_create_user_only = true
+  }
+
   password_policy {
     minimum_length                   = 8
     require_lowercase                = true
@@ -33,6 +39,17 @@ resource "aws_cognito_user_pool" "main" {
   tags = merge(var.tags, {
     Name = "${var.prefix}-user-pool"
   })
+}
+
+################################################################################
+# Admin group: may create, change, delete and deploy agents.
+# Name must match ADMIN_GROUP in code/control-plane/api/services/authz.py.
+################################################################################
+
+resource "aws_cognito_user_group" "admins" {
+  name         = "platform-admins"
+  user_pool_id = aws_cognito_user_pool.main.id
+  description  = "May create, change, delete and deploy agents"
 }
 
 ################################################################################

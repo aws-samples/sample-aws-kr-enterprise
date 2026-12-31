@@ -139,7 +139,13 @@ module "compute" {
 }
 
 module "cdn" {
-  source                         = "../../modules/cdn"
+  source = "../../modules/cdn"
+  providers = {
+    aws           = aws
+    aws.us_east_1 = aws.us_east_1
+  }
+  allowed_source_ips             = var.allowed_source_ips
+  eventbridge_secret             = module.compute.eventbridge_secret
   prefix                         = local.prefix
   domain_name                    = var.domain_name
   alb_dns                        = module.compute.alb_dns

@@ -1,7 +1,7 @@
 """Pydantic models for Agent Config, Card, Runtime. Spec Section 5.1."""
 
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, model_validator
+from typing import Literal, Optional
 
 
 class GatewayBinding(BaseModel):
@@ -29,12 +29,39 @@ class HarnessConfig(BaseModel):
     evaluator: EvaluatorConfig = EvaluatorConfig()
 
 
+# (module, name) pairs a `python_function` tool may use. Keep in sync with
+# PYTHON_FUNCTIONS in code/agent-runtime/internal_tools/__init__.py, which is the
+# enforcement point; this copy rejects a bad config before it is stored.
+ALLOWED_PYTHON_FUNCTIONS = {("report_tools.s3_uploader", "publish_report")}
+
+
 class InternalToolConfig(BaseModel):
     name: str
     description: str = ""
-    type: str
-    table: str = ""
-    module: str = ""
+    type: Literal[
+        "dynamodb_query",
+        "dynamodb_get",
+        "dynamodb_put",
+        "agent_invoke",
+        "scoped_agent_invoke",
+        "python_function",
+    ]
+    # Optional keys default to None so exclude_none drops them when stored; the
+    # runtime applies its own defaults only when a key is absent.
+    table: Optional[str] = None
+    module: Optional[str] = None
+    index: Optional[str] = None
+    fixedPK: Optional[str] = None
+    targetAgent: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _check_python_function(self):
+        if (
+            self.type == "python_function"
+            and (self.module, self.name) not in ALLOWED_PYTHON_FUNCTIONS
+        ):
+            raise ValueError(f"python_function not allowed: {self.module}.{self.name}")
+        return self
 
 
 class TriggerConfig(BaseModel):
@@ -104,7 +131,7 @@ class AgentCreateRequest(BaseModel):
     delegations: list[dict] = []
     harness: dict = {}
     triggers: list[dict] = []
-    internalTools: list[dict] = []
+    internalTools: list[InternalToolConfig] = []
     metadata: dict = {}
 
     model_config = {"extra": "allow"}
