@@ -12,7 +12,7 @@
 ### 사전 준비물
 
 - 플랫폼이 배포되어 있어야 합니다 (`./scripts/deploy-all.sh` 완료). 특히 **Phase 2(이미지 빌드)**가 끝나 ECR에 `base-image`가 있어야 "Deploy" 기능이 동작합니다.
-- **Cognito 계정** — 로그인에 필요합니다.
+- **Cognito 계정** — 로그인에 필요합니다. 가입 화면은 없으며 관리자가 만듭니다. Agent를 생성, 수정, 배포하려면 `platform-admins` 그룹에 속해야 합니다 ([배포 가이드](deployment-guide.md#create-users)).
 - **Bedrock 모델 액세스** (`AWS_REGION`에서 활성화):
   - 에이전트 실행용 **Claude Sonnet** (`global.anthropic.claude-sonnet-4-6`)
   - Agent Builder가 사용하는 **Claude Opus** (`global.anthropic.claude-opus-4-6-v1`)

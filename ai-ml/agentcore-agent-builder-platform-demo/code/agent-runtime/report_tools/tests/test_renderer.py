@@ -1,6 +1,9 @@
 import os
 import sys
 
+import pytest
+from jinja2.exceptions import SecurityError
+
 # Make `report_tools` importable when running pytest from code/agent-runtime/
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -43,3 +46,21 @@ def test_inline_template_autoescapes_data():
     html = render_report("x", {"executiveSummary": "<script>alert(1)</script>"}, template_str=tpl)
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;" in html
+
+
+@pytest.mark.parametrize(
+    "tpl",
+    [
+        "{{ cycler.__init__.__globals__.os.popen('id').read() }}",
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+    ],
+)
+def test_inline_template_cannot_reach_python_internals(tpl):
+    with pytest.raises(SecurityError):
+        render_report("x", {}, template_str=tpl)
+
+
+def test_inline_template_format_string_does_not_leak_globals():
+    # The sandbox renders the blocked lookup as empty rather than raising.
+    tpl = "[{{ '{0.__init__.__globals__}'.format(cycler) }}]"
+    assert render_report("x", {}, template_str=tpl) == "[]"

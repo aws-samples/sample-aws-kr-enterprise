@@ -5,11 +5,11 @@ import os
 
 from jinja2 import (
     ChainableUndefined,
-    Environment,
     FileSystemLoader,
     TemplateNotFound,
     select_autoescape,
 )
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,9 @@ def render_report(report_type: str, data: dict, template_str: str | None = None)
     (파일 템플릿이 없는 novel report_type용). 두 경로 모두 동일한 autoescape /
     ChainableUndefined 환경을 사용한다.
     """
-    env = Environment(
+    # template_str is written by the LLM and can be steered by the user's prompt.
+    # A plain Environment would let it reach Python internals and run commands.
+    env = ImmutableSandboxedEnvironment(
         loader=FileSystemLoader(TEMPLATE_DIR),
         undefined=ChainableUndefined,
         autoescape=select_autoescape(["html", "xml"]),

@@ -1,6 +1,7 @@
 """MCPClient + SigV4 transport + toolFilter. Spec Section 6.5, 11."""
 
 import os
+import re
 from functools import partial
 
 import httpx
@@ -89,17 +90,26 @@ def _create_transport_callable(gateway_id: str):
     return partial(streamablehttp_client, url=url, auth=_SigV4Auth())
 
 
+def _tool_filters(tool_filter: str | list[str]) -> dict | None:
+    """Translate a config toolFilter into Strands ToolFilters.
+
+    The key must be "allowed": MCPClient silently ignores unknown keys and then
+    exposes every tool. Gateways publish tools as `${target}___${tool}` while
+    configs store the bare tool name, so match with an optional target prefix.
+    """
+    if tool_filter == "all":
+        return None
+    names = [tool_filter] if isinstance(tool_filter, str) else tool_filter
+    return {"allowed": [re.compile(rf"(?:.+___)?{re.escape(n)}$") for n in names]}
+
+
 def connect_gateways(config: dict) -> list[MCPClient]:
     """Config의 gateways[] 기반으로 MCPClient 초기화.
     toolFilter가 "all"이면 전체 Tool, 배열이면 선택적 바인딩. Spec Section 6.5."""
     clients = []
     for gw in config.get("gateways", []):
         gateway_id = _resolve_gateway_id(gw["gatewayId"])
-        tool_filter = gw.get("toolFilter", "all")
-
-        tool_filters = None
-        if tool_filter != "all":
-            tool_filters = {"allowed_tool_names": tool_filter}
+        tool_filters = _tool_filters(gw.get("toolFilter", "all"))
 
         transport_callable = _create_transport_callable(gateway_id)
         client = MCPClient(

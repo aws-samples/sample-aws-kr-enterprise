@@ -45,7 +45,10 @@ cd ai-ml/agentcore-agent-builder-platform-demo
 export AWS_REGION=us-west-2
 export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
-# 3. 전체 배포 (약 15분, custom domain 없이 CloudFront 기본 도메인 사용)
+# 3. 접속을 허용할 공인 IP 설정 (필수, 설정하지 않으면 배포가 실패합니다)
+export TF_VAR_allowed_source_ips="[\"$(curl -s https://checkip.amazonaws.com)/32\"]"
+
+# 4. 전체 배포 (약 15분, custom domain 없이 CloudFront 기본 도메인 사용)
 ./scripts/deploy-all.sh
 ```
 
@@ -132,6 +135,7 @@ aws xray update-indexing-rule --name Default --rule '{"Probabilistic":{"DesiredS
 |----------|----------|-------|
 | `AWS_REGION` | Yes | AWS 리전 (e.g. us-west-2) |
 | `ACCOUNT_ID` | Yes | 12자리 AWS Account ID |
+| `TF_VAR_allowed_source_ips` | Yes | CloudFront 접속을 허용할 공인 IPv4 CIDR 목록 (e.g. `["203.0.113.10/32"]`). `iac/envs/dev/variables.tf`에서 직접 수정해도 됩니다 |
 | `DOMAIN_NAME` | No | Route53 hosted zone 도메인 (비우면 CloudFront 기본 도메인) |
 | `PROJECT_PREFIX` | No | 리소스 prefix (default: aiops-v2-dev) |
 
@@ -153,10 +157,11 @@ aws xray update-indexing-rule --name Default --rule '{"Probabilistic":{"DesiredS
 
 ## IAM / 최소 권한 참고
 
-두 개의 IAM role은 `bedrock-agentcore:*` 와일드카드 대신 **명시적인 bedrock-agentcore 액션 목록**으로 최소 권한을 구성합니다:
+IAM role은 `bedrock-agentcore:*` 와일드카드 대신 **명시적인 bedrock-agentcore 액션 목록**으로 최소 권한을 구성합니다:
 
 - **platform-api task role** — runtime CRUD(`CreateAgentRuntime`/`CreateAgentRuntimeEndpoint`/`GetAgentRuntime`/`GetAgentRuntimeEndpoint`/`ListAgentRuntimes`/`DeleteAgentRuntime`/`InvokeAgentRuntime`) + `CreateWorkloadIdentity`/`GetWorkloadIdentity`/`UpdateWorkloadIdentity`/`DeleteWorkloadIdentity`/`ListWorkloadIdentities`(Agent Builder에서 에이전트를 deploy할 때 workload identity가 생성됨) + gateway `ListGateways`/`ListGatewayTargets`/`GetGateway`.
-- **agentcore runtime role** — invoke(`InvokeAgentRuntime`/`GetAgentRuntime`) 외에, 런타임이 gateway 이름→id를 해석하기 위해 `ListGateways`/`GetGateway`/`ListGatewayTargets` 필요.
+- **agentcore runtime role** — invoke(`InvokeAgentRuntime`/`GetAgentRuntime`) 외에, 런타임이 gateway 이름→id를 해석하기 위해 `ListGateways`/`GetGateway`/`ListGatewayTargets` 필요. MCP Gateway는 `AWS_IAM` 인증이므로 호출에 `InvokeGateway`도 필요.
+- **agentcore report role** — report agent 전용. 리포트 서명 키 읽기와 reports bucket 쓰기 권한은 이 role에만 있음.
 
 > **확장 시 주의:** Memory, gateway/target 쓰기(write), CodeInterpreter, Browser, runtime Update/tagging 등 **다른 bedrock-agentcore API**를 호출하는 기능을 추가하면 이 정책들도 함께 확장해야 합니다. 넓은 `bedrock-agentcore:*` 하나면 모두 커버되지만, 여기서는 의도적으로 피했습니다. 현재 **부여되지 않은** 대표 액션(추가 필요 시 참고):
 > ```
@@ -238,6 +243,26 @@ terraform destroy -auto-approve
 
 > ⚠️ **비용 주의**: NAT Gateway, ALB, ECS Fargate, CloudFront, VPC Endpoints는 시간당 과금됩니다.
 > 데모 완료 후 반드시 `terraform destroy`를 실행하세요.
+
+## 보안
+
+이 샘플은 참고용입니다. 실제 환경에 적용하기 전에 보안 검토를 하세요.
+
+- **접속 IP 제한:** CloudFront는 `allowed_source_ips`에 적은 IP만 허용합니다. 설정하지 않으면 배포가 실패합니다.
+- **사용자:** 가입 기능이 없습니다. 관리자가 Cognito에서 사용자를 만듭니다.
+- **권한:** `platform-admins` 그룹만 agent를 생성, 수정, 삭제, 배포할 수 있습니다. 로그인한 사용자는 모든 agent와 세션을 볼 수 있습니다.
+- **MCP Gateway:** IAM 인증이 필요합니다.
+
+### 이전 버전을 배포했다면
+
+이전 버전은 누구나 가입할 수 있고 MCP Gateway에 인증이 없습니다. 재배포만으로는 모두 고쳐지지 않습니다.
+
+1. `allowed_source_ips`를 설정하고 `terraform apply`를 실행합니다.
+2. Cognito에서 모르는 사용자를 삭제하고, 관리자를 `platform-admins` 그룹에 넣습니다.
+3. 모르는 agent를 삭제합니다.
+4. 이미지를 다시 빌드한 뒤, 기존 AgentCore runtime과 DynamoDB의 `RUNTIME` 항목을 삭제하고 `deploy-agents.sh`를 실행합니다. 기존 runtime은 새 이미지와 role로 갱신되지 않습니다.
+5. 기존 `awsops-*` gateway와 target을 삭제하고 `deploy-gateways.sh`와 `register-gateway-targets.py`를 실행합니다.
+6. 리포트 서명 키를 교체합니다: `terraform apply -replace=module.cdn.tls_private_key.reports_signing`
 
 ## 참고
 
@@ -349,7 +374,10 @@ cd ai-ml/agentcore-agent-builder-platform-demo
 export AWS_REGION=us-west-2
 export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
-# 3. Deploy everything (uses CloudFront default domain — no custom domain needed)
+# 3. Set the public IP allowed to connect (required; the deploy fails without it)
+export TF_VAR_allowed_source_ips="[\"$(curl -s https://checkip.amazonaws.com)/32\"]"
+
+# 4. Deploy everything (uses CloudFront default domain — no custom domain needed)
 ./scripts/deploy-all.sh
 ```
 
@@ -395,6 +423,7 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 |----------|----------|-------------|
 | `AWS_REGION` | Yes | AWS region (e.g. us-west-2) |
 | `ACCOUNT_ID` | Yes | 12-digit AWS Account ID |
+| `TF_VAR_allowed_source_ips` | Yes | Public IPv4 CIDRs allowed to reach CloudFront (e.g. `["203.0.113.10/32"]`). You can edit `iac/envs/dev/variables.tf` instead |
 | `DOMAIN_NAME` | No | Route53 hosted zone domain (empty = CloudFront default domain) |
 | `PROJECT_PREFIX` | No | Resource prefix (default: aiops-v2-dev) |
 
@@ -427,10 +456,11 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 ## IAM / Least-Privilege Note
 
-The two IAM roles use **explicit bedrock-agentcore action lists** for least privilege instead of a broad `bedrock-agentcore:*`:
+The IAM roles use **explicit bedrock-agentcore action lists** for least privilege instead of a broad `bedrock-agentcore:*`:
 
 - **platform-api task role** — runtime CRUD (`CreateAgentRuntime`/`CreateAgentRuntimeEndpoint`/`GetAgentRuntime`/`GetAgentRuntimeEndpoint`/`ListAgentRuntimes`/`DeleteAgentRuntime`/`InvokeAgentRuntime`) + `CreateWorkloadIdentity`/`GetWorkloadIdentity`/`UpdateWorkloadIdentity`/`DeleteWorkloadIdentity`/`ListWorkloadIdentities` (deploying an agent from Agent Builder creates a workload identity) + gateway `ListGateways`/`ListGatewayTargets`/`GetGateway`.
-- **agentcore runtime role** — besides invoke (`InvokeAgentRuntime`/`GetAgentRuntime`), it needs `ListGateways`/`GetGateway`/`ListGatewayTargets` because the runtime resolves a gateway name → id.
+- **agentcore runtime role** — besides invoke (`InvokeAgentRuntime`/`GetAgentRuntime`), it needs `ListGateways`/`GetGateway`/`ListGatewayTargets` because the runtime resolves a gateway name → id. MCP Gateways use `AWS_IAM` authorization, so it also needs `InvokeGateway`.
+- **agentcore report role** — used only by the report agent. It alone can read the report signing key and write to the reports bucket.
 
 > **When extending:** if you add features that call **other bedrock-agentcore APIs** (Memory, gateway/target write, CodeInterpreter, Browser, runtime Update/tagging), you must extend these policies. A broad `bedrock-agentcore:*` would cover them but is intentionally avoided here. Actions **not currently granted** (add them when you enable the corresponding feature):
 > ```
@@ -461,6 +491,24 @@ terraform destroy -auto-approve
 > Always run `terraform destroy` after completing the demo.
 
 ## Security
+
+This sample is a reference. Review its security before using it in a real environment.
+
+- **Source IP allowlist:** CloudFront only accepts the addresses in `allowed_source_ips`. The deploy fails until it is set.
+- **Users:** there is no sign-up. An administrator creates users in Cognito.
+- **Permissions:** only the `platform-admins` group can create, change, delete or deploy agents. Every signed-in user can view all agents and sessions.
+- **MCP Gateways:** callers need IAM authentication.
+
+### If you deployed an earlier version
+
+Earlier versions allow anyone to sign up and create MCP Gateways without authentication. Redeploying alone does not fix everything.
+
+1. Set `allowed_source_ips` and run `terraform apply`.
+2. Delete unknown users in Cognito and add administrators to the `platform-admins` group.
+3. Delete unknown agents.
+4. Rebuild the images, then delete the existing AgentCore runtimes and their `RUNTIME` items in DynamoDB and run `deploy-agents.sh`. Existing runtimes do not pick up the new image or role.
+5. Delete the existing `awsops-*` gateways and their targets, then run `deploy-gateways.sh` and `register-gateway-targets.py`.
+6. Rotate the report signing key: `terraform apply -replace=module.cdn.tls_private_key.reports_signing`
 
 See [CONTRIBUTING](../../CONTRIBUTING.md) for security issue reporting.
 

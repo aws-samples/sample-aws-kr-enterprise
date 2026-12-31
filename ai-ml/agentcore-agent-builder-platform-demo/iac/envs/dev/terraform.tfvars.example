@@ -6,6 +6,10 @@ project     = "aiops-v2"
 env         = "dev"
 vpc_cidr    = "10.2.0.0/16"
 
+# Required — Fill out your source IP. CloudFront blocks every other address.
+# Uncomment and replace, or edit the default in variables.tf.
+# allowed_source_ips = ["203.0.113.10/32"]
+
 # Optional — leave empty to use CloudFront default domain
 # If set, requires ACM wildcard cert in both deployment region and us-east-1
 domain_name = ""

@@ -13,9 +13,11 @@ class DynamoDBService:
     def create_agent_config(self, agent_id: str, config: dict) -> dict:
         config["agentId"] = agent_id
         item = {
+            **config,
+            # Keys last: the create request allows extra fields, which must not
+            # redirect this write to another row.
             "PK": f"AGENT#{agent_id}",
             "SK": "CONFIG",
-            **config,
             "createdAt": datetime.now(timezone.utc).isoformat(),
         }
         self.table.put_item(Item=item)

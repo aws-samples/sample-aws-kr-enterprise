@@ -1,6 +1,6 @@
 #!/bin/bash
 # scripts/deploy-gateways.sh — Create 8 AgentCore MCP Gateways
-# Idempotent: skips existing gateways
+# Idempotent: skips existing gateways. Gateways require SigV4 (AWS_IAM) callers.
 set -euo pipefail
 
 if [ -z "${AWS_REGION:-}" ]; then
@@ -88,17 +88,27 @@ GATEWAYS=(
     "awsops-ops-gateway:Ops - AWS Knowledge, Core MCP"
 )
 
+OPEN_GATEWAYS=0
 for entry in "${GATEWAYS[@]}"; do
     GW_NAME="${entry%%:*}"
     GW_DESC="${entry##*:}"
     EXISTING=$(aws bedrock-agentcore-control list-gateways --region "$REGION" --output json 2>/dev/null | \
         python3 -c "import json,sys;gws=json.load(sys.stdin).get('items',[]); print(next((g['gatewayId'] for g in gws if g.get('name','')=='$GW_NAME'), ''))" 2>/dev/null || echo "")
     if [ -n "$EXISTING" ] && [ "$EXISTING" != "" ]; then
+        AUTH=$(aws bedrock-agentcore-control get-gateway --gateway-identifier "$EXISTING" \
+            --region "$REGION" --query authorizerType --output text)
+        if [ "$AUTH" = "NONE" ]; then
+            # The authorizer type of an existing gateway cannot be changed.
+            echo "  ERROR: $GW_NAME ($EXISTING) accepts UNAUTHENTICATED requests." >&2
+            echo "         Delete its targets and the gateway, then re-run this script." >&2
+            OPEN_GATEWAYS=1
+            continue
+        fi
         echo "  EXISTS: $GW_NAME ($EXISTING)"
     else
         RESULT=$(aws bedrock-agentcore-control create-gateway \
             --name "$GW_NAME" --role-arn "$ROLE_ARN" \
-            --protocol-type MCP --authorizer-type NONE \
+            --protocol-type MCP --authorizer-type AWS_IAM \
             --description "$GW_DESC" \
             --region "$REGION" --output json 2>&1)
         GW_ID=$(echo "$RESULT" | python3 -c "import json,sys;print(json.load(sys.stdin).get('gatewayId',''))" 2>/dev/null || echo "")
@@ -116,3 +126,8 @@ for g in sorted(gws, key=lambda x: x.get('name','')):
     if 'awsops' in g.get('name',''):
         print('  {} [{}] {}'.format(g['name'], g['status'], g['gatewayId']))
 "
+
+if [ "$OPEN_GATEWAYS" -ne 0 ]; then
+    echo "ERROR: unauthenticated gateways remain (see above)." >&2
+    exit 1
+fi

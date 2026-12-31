@@ -52,6 +52,7 @@ terraform apply
 | `project` | Yes | Project name (e.g. `aiops-v2`) | No |
 | `env` | Yes | Environment (e.g. `dev`) | No |
 | `vpc_cidr` | Yes | VPC CIDR block | No |
+| `allowed_source_ips` | Yes | Public IPv4 CIDRs allowed to reach CloudFront. Fill out your source IP; plan/apply fails on the placeholder | No |
 | `domain_name` | No | Route53 hosted zone domain — leave empty to use the CloudFront default domain | No |
 
 > CloudFront uses a **VPC Origin** to reach the ALB, so there is no `cloudfront_secret` variable.

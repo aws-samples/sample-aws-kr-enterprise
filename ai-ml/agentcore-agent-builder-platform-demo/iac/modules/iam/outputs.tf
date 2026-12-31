@@ -9,3 +9,7 @@ output "platform_api_task_role_arn" {
 output "agentcore_runtime_role_arn" {
   value = aws_iam_role.agentcore_runtime.arn
 }
+
+output "agentcore_report_role_arn" {
+  value = aws_iam_role.agentcore_report.arn
+}

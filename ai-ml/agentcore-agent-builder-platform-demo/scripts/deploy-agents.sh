@@ -14,6 +14,8 @@ ACCOUNT_ID="${ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output
 BASE_IMAGE="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/${PROJECT_PREFIX}/base-image:latest"
 REPORT_IMAGE="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/${PROJECT_PREFIX}/report-image:latest"
 ROLE_ARN="${AGENTCORE_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_PREFIX}-agentcore-runtime}"
+# The report agent alone may sign report URLs and write the reports bucket.
+REPORT_ROLE_ARN="${AGENTCORE_REPORT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_PREFIX}-agentcore-report}"
 INCIDENTS_TABLE="${INCIDENTS_TABLE:-${PROJECT_PREFIX}-incidents}"
 
 # Report agent runtime needs S3/CloudFront targets to write reports. Prefer
@@ -47,14 +49,14 @@ DEPLOY_FAILED=0
 # Create one agent runtime. Distinguishes an idempotent "already exists" skip
 # from a genuine failure (throttling, bad role/image, quota): only the former is
 # silently skipped, the latter sets DEPLOY_FAILED and is surfaced.
-# Args: agent_id runtime_name image_uri
+# Args: agent_id runtime_name image_uri role_arn
 create_runtime() {
-  local aid="$1" rname="$2" image="$3"
+  local aid="$1" rname="$2" image="$3" role="$4"
   local out rc
   set +e
   out=$(aws bedrock-agentcore-control create-agent-runtime \
     --agent-runtime-name "$rname" \
-    --role-arn "$ROLE_ARN" \
+    --role-arn "$role" \
     --network-configuration '{"networkMode":"PUBLIC"}' \
     --agent-runtime-artifact "{\"containerConfiguration\":{\"containerUri\":\"${image}\"}}" \
     --environment-variables "$(build_env "$aid")" \
@@ -105,14 +107,14 @@ for entry in "${AGENTS[@]}"; do
   AGENT_ID="${entry%%:*}"
   RUNTIME_NAME="${entry##*:}"
   echo "Deploying: $AGENT_ID → $RUNTIME_NAME (base image)"
-  create_runtime "$AGENT_ID" "$RUNTIME_NAME" "$BASE_IMAGE"
+  create_runtime "$AGENT_ID" "$RUNTIME_NAME" "$BASE_IMAGE" "$ROLE_ARN"
 done
 
 for entry in "${REPORT_AGENTS[@]}"; do
   AGENT_ID="${entry%%:*}"
   RUNTIME_NAME="${entry##*:}"
   echo "Deploying: $AGENT_ID → $RUNTIME_NAME (report image)"
-  create_runtime "$AGENT_ID" "$RUNTIME_NAME" "$REPORT_IMAGE"
+  create_runtime "$AGENT_ID" "$RUNTIME_NAME" "$REPORT_IMAGE" "$REPORT_ROLE_ARN"
 done
 
 echo "=== Waiting for runtimes to become READY ==="

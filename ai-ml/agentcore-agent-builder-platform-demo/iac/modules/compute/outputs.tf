@@ -17,3 +17,8 @@ output "eventbridge_api_destination_arn" {
 output "alb_security_group_id" {
   value = aws_security_group.alb.id
 }
+
+output "eventbridge_secret" {
+  value     = random_password.eventbridge_secret.result
+  sensitive = true
+}
