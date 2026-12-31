@@ -914,6 +914,19 @@ def query_alarms(alarm_prefix: str = "", include_history: bool = False) -> str:
         return f"Error: {e}"
 
 
+@tool
+def wait_seconds(seconds: int = 30) -> str:
+    """Wait before re-checking a resource (for effects that take time, e.g. health checks). Max 120 seconds per call.
+
+    Args:
+        seconds: 1-120
+    """
+    import time
+    s = max(1, min(int(seconds), 120))
+    time.sleep(s)
+    return f"Waited {s} seconds"
+
+
 # ========================================================================
 # Remediation capability catalog (single source for the executor and the RCA writer)
 # ========================================================================

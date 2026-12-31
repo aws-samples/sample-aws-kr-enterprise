@@ -138,6 +138,8 @@ function ActionCard({ action, reportId, onUpdate }) {
           {(displayStatus === "PENDING_APPROVAL" || displayStatus === "FAILED")
             ? <Button variant="contained" size="small" onClick={approve} disabled={loading} color={displayStatus === "FAILED" ? "error" : "primary"}
                 data-testid={`approve-${action.action_id}`}>{loading ? "실행 중..." : displayStatus === "FAILED" ? "재시도" : "승인 및 실행"}</Button>
+            : displayStatus === "NOT_RESOLVED"
+            ? <Chip label="적용됨 · 미해결" size="small" color="warning" data-testid={`not-resolved-${action.action_id}`} />
             : displayStatus === "MANUAL"
             ? <Chip label="수동 조치 필요" size="small" color="warning" variant="outlined" data-testid={`manual-${action.action_id}`} />
             : displayStatus === "EXECUTING"
@@ -157,7 +159,7 @@ function ActionCard({ action, reportId, onUpdate }) {
           </Paper>
         )}
         {action.execution_result && (
-          <Alert severity={action.status === "COMPLETED" ? "success" : "error"} sx={{ mt: 1, "& p": { m: 0 }, "& pre": { bgcolor: "rgba(0,0,0,0.06)", p: 1, borderRadius: 1, overflow: "auto" }, "& code": { fontSize: "0.85em" } }}>
+          <Alert severity={action.status === "COMPLETED" ? "success" : action.status === "NOT_RESOLVED" || action.status === "MANUAL" ? "warning" : "error"} sx={{ mt: 1, "& p": { m: 0 }, "& pre": { bgcolor: "rgba(0,0,0,0.06)", p: 1, borderRadius: 1, overflow: "auto" }, "& code": { fontSize: "0.85em" } }}>
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{action.execution_result}</ReactMarkdown>
           </Alert>
         )}

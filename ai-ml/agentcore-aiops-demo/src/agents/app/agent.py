@@ -9,7 +9,7 @@ from strands.multiagent import GraphBuilder
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 
 from tools import (logs_agent, metrics_agent, infrastructure_agent, knowledge_agent,
-                    remediation_agent, query_reports, query_alarms, remediation_capabilities)
+                    remediation_agent, query_reports, query_alarms, remediation_capabilities, wait_seconds)
 
 MODEL_ID = os.environ.get("MODEL_ID", "global.anthropic.claude-sonnet-4-6")
 REGION = os.environ.get("AWS_REGION", "ap-northeast-2")
@@ -141,6 +141,14 @@ CRITICAL rules for recommended_actions:
 - If the root cause is client-side traffic (not infrastructure), recommended_actions SHOULD BE EMPTY — there is nothing to fix on the infrastructure side
 - command and code MUST use real resource IDs from the investigation data — NEVER use placeholders
 - If the root cause is a configuration change, the action should REVERSE that specific change
+- Actions change ONLY resources in the impaired request path of THIS alarm. Never act on the principal or host
+  that made a change (do not stop, isolate, or restrict it): who made a change is a finding for humans, not a target.
+- impact.affected_resources MUST list the exact ID or ARN of every resource that any action changes.
+- The expected effect of each action must follow from collected evidence. If it depends on something that was not
+  verified (e.g. how a process is started, whether a setting survives a restart), state that assumption in the
+  description and set risk_level at least MEDIUM. Never present an unverified assumption as fact.
+- Do NOT speculate about intent (attack, compromise, malicious) without direct evidence. Report who changed what
+  and when; if the change looks unauthorized, say it should be verified with the change owner.
 
 EXECUTABILITY:
 After approval, actions are executed ONLY through these remediation tools:
@@ -175,7 +183,11 @@ REVIEWER_PROMPT = """You are an RCA Report Quality Reviewer. Evaluate the RCA re
    - FAIL if any action is preventive/optimization rather than remediation
    - If root cause is client-side traffic, recommended_actions SHOULD BE EMPTY — FAIL if actions are included
 5. ACTIONS - CORRECTNESS: Do the commands actually reverse/fix the identified root cause?
-6. ACTIONS - EXECUTABILITY: FAIL if an action marked "executable": true cannot be performed by the remediation
+6. ACTIONS - EVIDENCE: FAIL if an action's expected effect is stated as fact but rests on something the collected
+   data does not show (e.g. "the service restarts automatically on reboot" without evidence).
+7. ACTIONS - SCOPE: FAIL if an action changes a resource outside the impaired request path (e.g. stops or
+   restricts the principal/host that made a change), or if the report asserts malicious intent without evidence.
+8. ACTIONS - EXECUTABILITY: FAIL if an action marked "executable": true cannot be performed by the remediation
    tools listed in the writer instructions (it must be "executable": false, "status": "MANUAL").
 
 Respond in this EXACT format:
@@ -335,13 +347,17 @@ Execution steps:
    - NEVER change: resource IDs (instance ID, security group ID, target group ARN, etc.)
    - NEVER change: the intent of the action (e.g. don't switch authorize to revoke)
 4. Execute the corrected command via remediation_agent
-5. Use infrastructure_agent to verify the fix was applied (before/after comparison)
+5. VERIFY THE OUTCOME, not just the API call: use infrastructure_agent to check that the symptom the action was meant
+   to fix is gone (e.g. targets healthy, rule present, instance serving). Some effects take time: use wait_seconds and
+   re-check, for up to about 4 minutes in total.
+   - COMPLETED only if the outcome is verified.
+   - NOT_RESOLVED if the change was applied but the symptom is still present after waiting.
 
 If the action needs an operation that remediation_agent has no tool for, do not try workarounds: return
 status "UNSUPPORTED" (the action will be shown as a manual step and cannot be retried).
 
 Return the execution result as JSON:
-{"action_id": "...", "status": "COMPLETED" or "FAILED" or "UNSUPPORTED", "result": "what was done", "before": "state before", "after": "state after", "adjustments": "any parameter adjustments made and why"}
+{"action_id": "...", "status": "COMPLETED" or "NOT_RESOLVED" or "FAILED" or "UNSUPPORTED", "result": "what was done", "before": "state before", "after": "state after", "adjustments": "any parameter adjustments made and why"}
 
 CRITICAL SAFETY RULES:
 - NEVER modify resource identifiers (IDs, ARNs, names)
@@ -439,6 +455,36 @@ def _is_slack_webhook(url) -> bool:
     return u.scheme == "https" and u.hostname == "hooks.slack.com" and port is None and not u.username and not u.password
 
 
+RESOURCE_NAME_FLAG_RE = re.compile(
+    r"--(?:auto-scaling-group-name|db-instance-identifier|db-cluster-identifier|alarm-names?|function-name|cluster|service)"
+    r"[ =]+([^\s]+)")
+RESOURCE_ID_RE = re.compile(r"\b(?:i|sg|acl|subnet|vpc|rtb|nat|igw|eni|vol|ami|lt)-[0-9a-f]{8,17}\b|arn:aws[\w\-]*:[^\s'\"]+")
+
+
+def _limit_actions_to_affected_resources(parsed: dict) -> None:
+    """Deterministic guard: an action may be auto-executed only if every resource it references is listed in
+    impact.affected_resources. Anything else (e.g. the host that made a change) becomes a manual step."""
+    impact = parsed.get("impact") if isinstance(parsed.get("impact"), dict) else {}
+    scope = json.dumps(impact.get("affected_resources", []), ensure_ascii=False)
+    for a in parsed.get("recommended_actions", []) or []:
+        if not isinstance(a, dict) or a.get("status") == "MANUAL":
+            continue
+        text = f"{a.get('command', '')} {a.get('code', '')}"
+        refs = set(RESOURCE_ID_RE.findall(text))
+        # Named resources (ASG, DB instance, alarm, function, cluster/service) referenced by CLI flags
+        refs |= {v.strip("'\"") for v in RESOURCE_NAME_FLAG_RE.findall(a.get("command", ""))}
+        outside = []
+        for ref in refs:
+            # ARNs may be listed by name (e.g. target group or load balancer name) instead of the full ARN
+            names = [seg for seg in ref.split("/")[1:] if len(seg) > 3] if ref.startswith("arn:") else []
+            if ref not in scope and not any(n in scope for n in names):
+                outside.append(ref)
+        if not refs or outside:
+            a["executable"], a["status"] = False, "MANUAL"
+            a["manual_reason"] = ("resources outside the affected workload: " + ", ".join(sorted(outside))
+                                  if outside else "no resource ID in command")
+
+
 def _rca_background(task_id, prompt, payload):
     """Background thread: run RCA Graph, update DDB, send notifications."""
     import boto3
@@ -477,6 +523,7 @@ def _rca_background(task_id, prompt, payload):
         for a in parsed.get("recommended_actions", []) or []:
             if isinstance(a, dict) and (a.get("executable") is False or a.get("status") == "MANUAL"):
                 a["executable"], a["status"] = False, "MANUAL"
+        _limit_actions_to_affected_resources(parsed)
         report_data = {
             "report_id": report_id, "created_at": created_at, "workload": workload_name,
             "alarm": alarm_data, **parsed, "status": "PENDING",
@@ -518,6 +565,14 @@ def _rca_background(task_id, prompt, payload):
     app.complete_async_task(task_id)
 
 
+def _executor_status(result_text: str) -> str:
+    """Status from the executor's final JSON ("status": ...). Unknown or missing -> FAILED (never assume success)."""
+    found = re.findall(r'"status"\s*:\s*"([A-Z_]+)"', result_text)
+    last = found[-1] if found else ""
+    return {"COMPLETED": "COMPLETED", "NOT_RESOLVED": "NOT_RESOLVED",
+            "UNSUPPORTED": "MANUAL"}.get(last, "FAILED")  # MANUAL: no tool for it, retry would fail again
+
+
 def _executor_background(task_id, prompt, payload):
     """Background thread: execute approved action, update DDB."""
     import boto3
@@ -529,15 +584,9 @@ def _executor_background(task_id, prompt, payload):
 
     try:
         executor = Agent(model=model, system_prompt=EXECUTOR_PROMPT,
-                         tools=[remediation_agent, infrastructure_agent], callback_handler=None)
+                         tools=[remediation_agent, infrastructure_agent, wait_seconds], callback_handler=None)
         result_text = str(executor(prompt))
-        # Check if agent reported failure in its response
-        if re.search(r'"status"\s*:\s*"UNSUPPORTED"', result_text):
-            exec_status = "MANUAL"  # permanent: no executor tool for this operation, retry would fail again
-        elif "FAILED" in result_text.upper() and "COMPLETED" not in result_text.upper():
-            exec_status = "FAILED"
-        else:
-            exec_status = "COMPLETED"
+        exec_status = _executor_status(result_text)
     except Exception as e:
         result_text = f"실행 오류: {e}"
         exec_status = "FAILED"
@@ -551,7 +600,7 @@ def _executor_background(task_id, prompt, payload):
                 a["status"] = exec_status
                 a["execution_result"] = result_text[:2000]
                 break
-        all_done = all(a.get("status") in ("COMPLETED", "FAILED", "PENDING_APPROVAL", "MANUAL") for a in rd.get("recommended_actions", []))
+        all_done = all(a.get("status") in ("COMPLETED", "FAILED", "PENDING_APPROVAL", "MANUAL", "NOT_RESOLVED") for a in rd.get("recommended_actions", []))
         report_status = "RESOLVED" if all_done and any(a.get("status") == "COMPLETED" for a in rd.get("recommended_actions", [])) else item.get("status", "APPROVED")
         reports_table.update_item(
             Key={"report_id": report_id},
