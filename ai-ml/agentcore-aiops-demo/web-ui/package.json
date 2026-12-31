@@ -15,6 +15,9 @@
     "react-scripts": "5.0.1",
     "remark-gfm": "^4.0.1"
   },
+  "devDependencies": {
+    "typescript": "^4.9.5"
+  },
   "scripts": {
     "start": "react-scripts start",
     "build": "react-scripts build"
